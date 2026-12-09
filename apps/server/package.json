@@ -1,0 +1,13 @@
+{
+  "name": "@openbot-zalo/server",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1",
+    "@openbot-zalo/core": "workspace:*",
+    "@openbot-zalo/zalo-bot": "workspace:*",
+    "@openbot-zalo/zalo-oa": "workspace:*",
+    "@openbot-zalo/zalo-personal": "workspace:*",
+    "zod": "^4"
+  }
+}
