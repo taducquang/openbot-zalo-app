@@ -11,6 +11,7 @@ import type {
 } from "@openbot-zalo/core";
 import { isTrustedMediaUrl, ProviderError } from "@openbot-zalo/core";
 import { z } from "zod";
+import { version } from "../../../package.json";
 
 export interface McpServices {
   connections(provider: Provider): string[];
@@ -87,7 +88,7 @@ async function result(
 }
 
 function makeServer(provider: Provider, services: McpServices) {
-  const server = new McpServer({ name: provider, version: "1.0.0" });
+  const server = new McpServer({ name: provider, version });
   function connection(connectionId: string): Connection {
     if (!services.connections(provider).includes(connectionId))
       throw new ToolFailure("Connection not registered for this provider.");

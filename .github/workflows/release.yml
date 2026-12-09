@@ -1,0 +1,134 @@
+name: Release
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths: [package.json] # GitHub ignores path filters for tag pushes.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    if: ${{ !github.event.deleted && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) }}
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: node --test .github/scripts/release-version.test.mjs
+      - id: plan
+        name: Check manifest version and triggering ref
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          version=$(node .github/scripts/release-version.mjs)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.version != ''
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+      - name: Verify source
+        run: |
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun run lint
+          bun test
+      - name: Build, smoke-test and archive the native image
+        shell: bash
+        run: |
+          set -euo pipefail
+          image="openbot-zalo-app:$VERSION"
+          docker build --platform "linux/$ARCH" -f docker/Dockerfile -t "$image" \
+            --label "org.opencontainers.image.version=$VERSION" \
+            --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" .
+          test "$(docker image inspect -f '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$ARCH"
+          cid=$(docker run -d --network none --health-interval=1s --health-start-period=1s \
+            -e DATA_DIR=/tmp/bridge-smoke -e API_KEY="$(openssl rand -hex 32)" \
+            -e ENCRYPTION_KEY="$(openssl rand -hex 32)" "$image")
+          trap 'docker rm -f "$cid" >/dev/null' EXIT
+          for _ in {1..30}; do
+            case "$(docker inspect -f '{{.State.Status}}/{{.State.Health.Status}}' "$cid")" in
+              running/starting) sleep 1 ;;
+              *) break ;;
+            esac
+          done
+          test "$(docker inspect -f '{{.State.Health.Status}}' "$cid")" = healthy
+          docker save "$image" | gzip -1 > "openbot-zalo-app-v$VERSION-linux-$ARCH.tar.gz"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: image-${{ matrix.arch }}
+          path: openbot-zalo-app-v${{ env.VERSION }}-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-v${{ needs.plan.outputs.version }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: image-*
+          merge-multiple: true
+          path: dist
+      - name: Create tag and GitHub Release without replacing existing releases
+        working-directory: dist
+        shell: bash
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          commit=$(git rev-parse HEAD)
+          archives=("openbot-zalo-app-$tag-linux-amd64.tar.gz" "openbot-zalo-app-$tag-linux-arm64.tar.gz")
+          sha256sum "${archives[@]}" > SHA256SUMS
+
+          if git show-ref --verify --quiet "refs/tags/$tag"; then
+            if [[ "$(git rev-parse "refs/tags/$tag^{commit}")" != "$commit" ]]; then
+              echo "::error::$tag already points to another commit"; exit 1
+            fi
+          else
+            gh api --silent --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$tag" -f "sha=$commit"
+          fi
+          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
+            if [[ "$draft" == true ]]; then
+              echo "::error::An unpublished draft exists for $tag. Inspect it before retrying."; exit 1
+            fi
+            echo "$tag is already published. Leaving its assets unchanged."; exit 0
+          fi
+          flags=(--verify-tag --generate-notes --title "$tag")
+          if [[ "$VERSION" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$tag" "${flags[@]}" "${archives[@]}" SHA256SUMS \
+            --notes "Verify the archive for your architecture against SHA256SUMS, then use docker load to install openbot-zalo-app:$VERSION."

@@ -10,6 +10,7 @@ import {
   type ProviderRuntime,
   Store,
 } from "@openbot-zalo/core";
+import { version } from "../../../package.json";
 import { handleMcp, type McpServices } from "../src/mcp";
 
 const bot = { provider: "zalo-bot", connectionId: "shared" } as const;
@@ -55,7 +56,7 @@ async function open(provider: Provider) {
   const client = new Client({ name: "offline-test", version: "1" });
   clients.push(client);
   await client.connect(transport);
-  expect(client.getServerVersion()?.name).toBe(provider);
+  expect(client.getServerVersion()).toMatchObject({ name: provider, version });
   expect(transport.sessionId).toBeUndefined();
   return client;
 }
