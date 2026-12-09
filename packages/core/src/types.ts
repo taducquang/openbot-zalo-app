@@ -51,6 +51,10 @@ export interface Media {
   url: string;
   name?: string;
 }
+export interface OutboundBody {
+  text: string;
+  media?: Media | { kind: "oa-file"; token: string };
+}
 export interface DriverContext extends Connection {
   secret(name: string): string | null;
   save(name: string, value: string): void;
@@ -62,7 +66,7 @@ export interface DriverContext extends Connection {
 export interface ProviderRuntime {
   start(): Promise<void>;
   stop(): Promise<void>;
-  send(chat: Chat, body: { text: string; media?: Media }): Promise<void>;
+  send(chat: Chat, body: OutboundBody, stillAuthorized?: () => boolean): Promise<void>;
   status(): { state: string; detail?: string };
   webhook?(request: Request): Promise<Response>;
   oauthStart?(): Promise<string>;

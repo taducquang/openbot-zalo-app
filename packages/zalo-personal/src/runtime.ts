@@ -203,7 +203,7 @@ export function makeRuntime(
       }
       return qr ? { state, qr } : { state };
     },
-    async send(chat, body) {
+    async send(chat, body, stillAuthorized = () => true) {
       const dest = { ...chat },
         text = body.text,
         id = generation,
@@ -221,6 +221,7 @@ export function makeRuntime(
           if (id !== generation || state !== "connected")
             throw new PersonalError("Account is offline");
           allowed(dest);
+          if (!stillAuthorized()) throw new PersonalError("Binding changed");
           nextSend = performance.now() + options.pace;
           try {
             await session.sendMessage(

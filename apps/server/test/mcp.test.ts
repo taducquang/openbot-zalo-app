@@ -5,7 +5,7 @@ import { CallToolResultSchema } from "@modelcontextprotocol/sdk/types.js";
 import {
   type Chat,
   type Connection,
-  type Media,
+  type OutboundBody,
   type Provider,
   type ProviderRuntime,
   Store,
@@ -20,7 +20,7 @@ const target = { connectionId: "shared", chat: dm };
 const clients: Client[] = [];
 let store: Store;
 let services: McpServices;
-let sent: { c: Connection; chat: Chat; body: { text: string; media?: Media } }[];
+let sent: { c: Connection; chat: Chat; body: OutboundBody }[];
 beforeEach(() => {
   store = new Store(":memory:");
   sent = [];
@@ -174,8 +174,11 @@ test("two accounts sharing an ID never borrow each other's media send permission
   const [b, o] = await Promise.all([open(bot.provider), open(oa.provider)]);
   const url = "https://f10-zpcloud.zdn.vn/document.pdf";
   expect((await call(b, "send_file", { ...target, url })).error).toBe(true);
-  expect((await call(o, "send_file", { ...target, url })).error).toBe(false);
-  expect(sent).toEqual([{ c: oa, chat: dm, body: { text: "", media: { kind: "file", url } } }]);
+  expect((await call(o, "send_file", { ...target, url })).error).toBe(true);
+  expect((await call(o, "send_file", { ...target, fileToken: "uploaded-doc" })).error).toBe(false);
+  expect(sent).toEqual([
+    { c: oa, chat: dm, body: { text: "", media: { kind: "oa-file", token: "uploaded-doc" } } },
+  ]);
   store.revoke(oa, dm);
   expect((await call(o, "send_file", { ...target, url })).error).toBe(true);
   expect(sent).toHaveLength(1);
