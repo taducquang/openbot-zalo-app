@@ -5,6 +5,7 @@
   "exports": "./src/index.ts",
   "dependencies": {
     "@openbot-zalo/core": "workspace:*",
+    "image-size": "2.3.0",
     "zca-js": "2.4.0",
     "zod": "^4.1.0"
   }

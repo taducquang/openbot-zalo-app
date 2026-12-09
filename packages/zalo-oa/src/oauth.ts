@@ -170,15 +170,14 @@ export class OAuth {
     this.mustRun();
     const p = url.searchParams,
       raw = this.ctx.secret("oauthPending");
-    const pending =
-      raw &&
-      z
-        .object({ state: z.string(), verifier: z.string(), until: z.number() })
-        .safeParse(JSON.parse(raw));
+    const pending = !raw
+      ? undefined
+      : z
+          .object({ state: z.string(), verifier: z.string(), until: z.number() })
+          .safeParse(JSON.parse(raw));
     const code = p.get("code");
     if (
-      !pending ||
-      !pending.success ||
+      !pending?.success ||
       pending.data.until <= Date.now() ||
       !code ||
       code.length > 2048 ||

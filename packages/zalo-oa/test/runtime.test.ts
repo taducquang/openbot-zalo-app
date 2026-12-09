@@ -158,7 +158,7 @@ test("OA MAC binds exact bytes, app, timestamp and recipient; ACK waits only for
     const result = await f.rt.webhook(
       new Request("https://bridge.invalid", {
         method: "POST",
-        body: tamper ? raw + " " : raw,
+        body: tamper ? `${raw} ` : raw,
         headers: { "Content-Type": "application/json", "X-ZEvent-Signature": sig },
       }),
     );

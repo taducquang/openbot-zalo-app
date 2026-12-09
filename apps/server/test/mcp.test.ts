@@ -82,6 +82,8 @@ test("SDK handshake, discovery and call: only provider tools, with explicit sche
     "list_connections",
     "list_groups",
     "read_history",
+    "send_file",
+    "send_image",
     "send_text",
   ]);
   expect(tools.find((t) => t.name === "send_text")?.inputSchema).toMatchObject({

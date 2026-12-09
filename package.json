@@ -11,7 +11,8 @@
     "lint": "biome check .",
     "typecheck": "tsc --noEmit",
     "test": "bun test",
-    "start": "bun apps/server/src/index.ts"
+    "start": "bun apps/server/src/index.ts",
+    "admin": "bun apps/server/src/cli.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10",

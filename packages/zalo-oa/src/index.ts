@@ -88,7 +88,7 @@ export function createRuntime(ctx: DriverContext, http: Http = fetch) {
           .update(config.oaSecretKey)
           .digest("hex");
         if (
-          !equalSecret("mac=" + digest, signature) ||
+          !equalSecret(`mac=${digest}`, signature) ||
           !fresh(Number(timestamp)) ||
           app_id !== config.appId
         )

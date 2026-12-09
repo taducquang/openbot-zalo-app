@@ -319,7 +319,7 @@ export class Bridge {
       // or replay beyond OpenBot's idempotency window. Operator must reconcile this agent.
       this.db
         .query(
-          "UPDATE bridge_jobs SET phase='held',outcome='enqueue-unknown',body=NULL WHERE key=? AND phase='submit'",
+          "UPDATE bridge_jobs SET phase='held',outcome='enqueue-unknown',body=NULL,event=NULL WHERE key=? AND phase='submit'",
         )
         .run(j.key);
       return;
@@ -347,7 +347,9 @@ export class Bridge {
           .get(j.agent, id, j.key)
       ) {
         this.db
-          .query("UPDATE bridge_jobs SET phase='held',outcome='ambiguous-delivery' WHERE key=?")
+          .query(
+            "UPDATE bridge_jobs SET phase='held',outcome='ambiguous-delivery',body=NULL,event=NULL WHERE key=?",
+          )
           .run(j.key);
         return;
       }

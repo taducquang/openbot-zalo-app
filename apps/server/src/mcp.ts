@@ -9,7 +9,7 @@ import type {
   ProviderRuntime,
   Store,
 } from "@openbot-zalo/core";
-import { ProviderError } from "@openbot-zalo/core";
+import { isTrustedMediaUrl, ProviderError } from "@openbot-zalo/core";
 import { z } from "zod";
 
 export interface McpServices {
@@ -29,23 +29,13 @@ const text = z
   .max(16000)
   .refine((value) => !!value.trim(), "Text cannot be blank");
 
-// Only forward a reference. The bridge must not become a downloader for user-supplied URLs.
-// Match the literal authority; URL normalization alone also accepts credentials, escaped hosts
-// and whitespace. Keep this narrow even for drivers which accept a wider range of URLs.
-const cdnAuthority =
-  /^https:\/\/(?:f1[012]-zpcloud\.zdn\.vn|zpsocial-f49-org\.zadn\.vn|t\.f3\.photo\.zdn\.vn)(?::443)?\//;
+// Only reviewed HTTPS CDN authorities. SDK uploads use the DNS-pinned, quota-limited stager.
 const mediaUrl = z
   .url()
   .max(4096)
-  .refine(
-    (value) =>
-      cdnAuthority.test(value) &&
-      !/[\s\\#]/u.test(value) &&
-      Array.from(value).every((c) => c.charCodeAt(0) >= 32 && c.charCodeAt(0) !== 127),
-    "Use an HTTPS URL on an approved Zalo CDN host, without user information or fragment.",
-  )
+  .refine(isTrustedMediaUrl, "Use an approved Zalo CDN HTTPS URL.")
   .describe(
-    "HTTPS URL on f10/f11/f12-zpcloud.zdn.vn, zpsocial-f49-org.zadn.vn or t.f3.photo.zdn.vn",
+    "HTTPS URL on f10/f11/f12-zpcloud.zdn.vn, file-stal-1.dlfl.vn, zpsocial-f49-org.zadn.vn or t.f3.photo.zdn.vn",
   );
 
 // Never echo raw runtime state/detail (third-party libraries can include credentials in errors).
@@ -62,6 +52,7 @@ const publicStates = new Set([
   "pair_failed",
   "pairing",
   "confirm_on_phone",
+  "unavailable",
   "error",
   "polling",
   "webhook",
@@ -169,19 +160,17 @@ function makeServer(provider: Provider, services: McpServices) {
     },
     ({ connectionId, chat, text }) => send(connectionId, chat, { text }),
   );
-  if (provider !== "zalo-personal") {
-    for (const kind of ["image", "file"] as const) {
-      if (provider === "zalo-oa" && kind === "file") continue;
-      server.registerTool(
-        `send_${kind}`,
-        {
-          description: `Send a ${kind} from the Zalo HTTPS media CDN to an allowlisted chat.`,
-          inputSchema: destination.extend({ url: mediaUrl, caption: text.optional() }),
-        },
-        ({ connectionId, chat, url, caption }) =>
-          send(connectionId, chat, { text: caption ?? "", media: { kind, url } }),
-      );
-    }
+  for (const kind of ["image", "file"] as const) {
+    if (provider === "zalo-oa" && kind === "file") continue;
+    server.registerTool(
+      `send_${kind}`,
+      {
+        description: `Send a ${kind} from the Zalo HTTPS media CDN to an allowlisted chat.`,
+        inputSchema: destination.extend({ url: mediaUrl, caption: text.optional() }),
+      },
+      ({ connectionId, chat, url, caption }) =>
+        send(connectionId, chat, { text: caption ?? "", media: { kind, url } }),
+    );
   }
   if (provider === "zalo-oa")
     server.registerTool(

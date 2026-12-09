@@ -101,7 +101,7 @@ test("send checks bot identity, uses documented media fields, chunks Unicode and
   await rt.start();
   const chat = { kind: "dm", id: "u" } as const;
   await rt.send(chat, {
-    text: "a".repeat(1999) + "🙂",
+    text: `${"a".repeat(1999)}🙂`,
     media: { kind: "file", url: "https://t.f3.photo.zdn.vn/doc.pdf" },
   });
   expect(calls[1]).toEqual([

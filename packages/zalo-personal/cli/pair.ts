@@ -21,6 +21,7 @@ async function main() {
     const res = await fetch(url, {
       method: "POST",
       redirect: "error",
+      proxy: false,
       headers: { Authorization: `Bearer ${key}` },
       signal: AbortSignal.timeout(10_000),
     });

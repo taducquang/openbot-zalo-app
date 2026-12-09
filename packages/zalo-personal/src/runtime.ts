@@ -9,6 +9,7 @@ import type { Chat, DriverContext, ProviderRuntime } from "../../core/src/types"
 import { readSession, sessionKey } from "./credentials";
 import { normalize } from "./message";
 import type { Client, Session } from "./sdk";
+import { upload } from "./upload";
 
 const defaults = {
   pace: 2000,
@@ -61,11 +62,17 @@ export function makeRuntime(
     const delay = Math.min(60_000, options.backoff * 2 ** Math.min(failures++, 10));
     after(delay * (0.5 + options.random() * 0.5), () => void connect());
   }
-  function listen(session: Session, id: number) {
+  function listen(session: Session, id: number, credentials?: Credentials) {
     if (id !== generation) return;
     const ownId = session.getOwnId();
     if (typeof ownId !== "string" || !ownId || ownId === "0")
       throw new PersonalError("Missing account identity");
+    if (ctx.claimIdentity && !ctx.claimIdentity(ownId)) {
+      reset();
+      report("setup_required", "Account does not match the registered connection");
+      return;
+    }
+    if (credentials) ctx.save(sessionKey, JSON.stringify(credentials));
     api = session;
     report("connecting");
     const ws = session.listener;
@@ -161,8 +168,7 @@ export function makeRuntime(
       qr = undefined;
       abortQR = undefined;
       if (!credentials) throw new PersonalError("Missing session");
-      ctx.save(sessionKey, JSON.stringify(credentials));
-      listen(session, id);
+      listen(session, id, credentials);
     } catch {
       if (id === generation) {
         reset();
@@ -179,7 +185,7 @@ export function makeRuntime(
         ["stopped", "unpaired", "disconnected", "setup_required", "pair_failed"].includes(state)
       ) {
         failures = 0;
-        await connect();
+        void connect(); // Account login must not block the HTTP listener or other providers.
       }
     },
     async stop() {
@@ -209,7 +215,9 @@ export function makeRuntime(
         id = generation,
         session = api;
       allowed(dest);
-      if (body.media || !text?.trim()) throw new PersonalError("Only nonempty text is supported");
+      const media = body.media;
+      if (media?.kind === "oa-file" || (!media && !text?.trim()) || (media && !ctx.loadUpload))
+        throw new PersonalError("Message type unavailable");
       if (!session || state !== "connected") throw new PersonalError("Account is offline");
       if (queued >= 20) throw new PersonalError("Send queue is full");
       queued++;
@@ -222,10 +230,14 @@ export function makeRuntime(
             throw new PersonalError("Account is offline");
           allowed(dest);
           if (!stillAuthorized()) throw new PersonalError("Binding changed");
-          nextSend = performance.now() + options.pace;
           try {
+            const attachment = media ? await upload(ctx, media) : undefined;
+            if (id !== generation || state !== "connected" || !stillAuthorized())
+              throw new PersonalError("Connection changed");
+            allowed(dest);
+            nextSend = performance.now() + options.pace;
             await session.sendMessage(
-              text,
+              attachment ? { msg: text, attachments: [attachment] } : text,
               dest.id,
               dest.kind === "group" ? ThreadType.Group : ThreadType.User,
             );
