@@ -95,8 +95,9 @@ export class OpenBotAutomationClient {
       text,
       clientMessageId,
     });
-    const match = result.deliveries.find((d) => d.recipientAgentId === agent);
-    if (!match) throw new BridgeError("protocol", "No receipt for target agent");
+    const [match] = result.deliveries;
+    if (result.deliveries.length !== 1 || !match || match.recipientAgentId !== agent)
+      throw new BridgeError("protocol", "No unique receipt for target agent");
     return match.id;
   }
   delivery(agent: string, key: string) {
