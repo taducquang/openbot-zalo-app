@@ -110,3 +110,10 @@ test("bounded history and receipts survive reopening a migrated database", () =>
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("an existing vault refuses the wrong key before any provider can write credentials", () => {
+  const key = randomBytes(32).toString("hex");
+  new Vault(store, key).put(m, "proof", "readable");
+  expect(() => new Vault(store, randomBytes(32).toString("hex"))).toThrow("authentication");
+  expect(new Vault(store, key).get(m, "proof")).toBe("readable");
+});

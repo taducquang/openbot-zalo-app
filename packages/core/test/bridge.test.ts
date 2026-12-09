@@ -417,7 +417,7 @@ test("opening a phase-one database migrates in place without resubmitting legacy
   allow(alice);
   store.record(alice, "legacy");
   store.db.exec(
-    `DROP TRIGGER bridge_revoked; DROP TRIGGER bridge_rebound; DROP TABLE bridge_interactions; DROP TABLE bridge_jobs; PRAGMA user_version=1;`,
+    `DROP TABLE connections; DROP TRIGGER bridge_route_removed; DROP TRIGGER bridge_send_revoked; DROP TRIGGER bridge_send_rebound; DROP TRIGGER bridge_revoked; DROP TRIGGER bridge_rebound; DROP TABLE bridge_interactions; DROP TABLE bridge_jobs; PRAGMA user_version=1;`,
   );
   restart();
   expect(store.history(alice, alice.chat)[0]?.text).toBe(alice.text);

@@ -74,7 +74,9 @@ export class Router {
   private async submit(m: InboundMessage, key: string): Promise<Submission> {
     const route = this.store.route(m, m.chat);
     if (!route) return { status: "unbound" } as const;
-    const text = envelopeFor(this.store, m, route, key);
+    const safe = { ...m };
+    delete safe.attachments; // Only Bridge.prepare can vouch for local paths.
+    const text = envelopeFor(this.store, safe, route, key);
     if (text === null) return { status: "oversize" };
     const deliveryId = await this.client.enqueue(route.agentId, text, key);
     const current = this.store.route(m, m.chat);

@@ -5,3 +5,5 @@ import { client } from "./sdk";
 export function createRuntime(ctx: DriverContext): ProviderRuntime {
   return makeRuntime(ctx, client());
 }
+
+export { readSession } from "./credentials";

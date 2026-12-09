@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { Resolver } from "node:dns/promises";
-import { lstat, mkdir, open, opendir, realpath, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, opendir, readFile, realpath, unlink } from "node:fs/promises";
 import { isIPv4 } from "node:net";
 import { join, resolve } from "node:path";
 import type { InboundMessage } from "./types";
@@ -36,6 +36,8 @@ function trustedURL(raw: unknown) {
   const host = /^https:\/\/([a-z0-9.-]+)(?::443)?\//.exec(raw)?.[1];
   if (host && hosts.has(host)) return new URL(raw);
 }
+
+export const isTrustedMediaUrl = (raw: string) => !!trustedURL(raw);
 
 function publicIPv4(ip: string) {
   if (!isIPv4(ip)) return false;
@@ -231,5 +233,31 @@ export function createMediaStager(
       busy.delete(root);
     }
     return paths.length ? { ...message, attachments: paths } : message;
+  };
+}
+
+/** For an authorized outbound SDK upload only. Same pinned DNS, deadline, size, directory and
+ * single-writer rules as the inbound stager. Neither a local path nor a redirect is accepted. */
+export function createUploadReader(dir: string, io: MediaIO = network) {
+  const root = resolve(dir);
+  return async (raw: string): Promise<Buffer> => {
+    const url = trustedURL(raw);
+    if (!url || busy.has(root)) throw Error("Media unavailable");
+    busy.add(root);
+    try {
+      const signal = io.deadline(),
+        limit = await capacity(root, signal);
+      const path = limit > 0 ? await download(root, url, limit, signal, io) : undefined;
+      if (!path) throw Error("Media unavailable");
+      try {
+        return await readFile(path);
+      } finally {
+        await unlink(path);
+      }
+    } catch {
+      throw Error("Media unavailable");
+    } finally {
+      busy.delete(root);
+    }
   };
 }

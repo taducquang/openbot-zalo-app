@@ -208,7 +208,7 @@ test("outbound rechecks authorization in queue, paces both thread types and surv
   expect((stamps[1] ?? 0) - (stamps[0] ?? 0)).toBeGreaterThanOrEqual(24);
   await expect(
     rt.send(dm, { text: "", media: { kind: "file", url: "file:///etc/passwd" } }),
-  ).rejects.toThrow("Only nonempty text");
+  ).rejects.toThrow("Message type unavailable");
 });
 test("coalesces error and close, ignores stale sessions and cancels backoff on stop", async () => {
   const { ws, sdk, rt, ctx } = fixture({ backoff: 6 });
@@ -303,3 +303,36 @@ for (const type of [Qr.QRCodeDeclined, Qr.QRCodeExpired] as const) {
     expect(await rt.pair()).toEqual({ state: "pair_failed" });
   });
 }
+
+test("personal media stays within the allowed thread and only passes buffers to the SDK", async () => {
+  const { ctx, api, rt, ws } = fixture();
+  ctx.allowed.mockReturnValue(true);
+  const context: DriverContext = ctx;
+  context.loadUpload = async () => Buffer.from("hello");
+  await rt.start();
+  const url = "https://f10-zpcloud.zdn.vn/f.txt";
+  ws.emit(
+    "message",
+    new GroupMessage(
+      "account",
+      data({ msgType: "share.file", content: { fileUrl: url, title: "Notes" } }),
+    ),
+  );
+  expect(ctx.receive.mock.calls[0]?.[0]).toMatchObject({
+    text: "Notes",
+    media: [{ kind: "file", url }],
+  });
+  await rt.send(dm, { text: "caption", media: { kind: "file", url } });
+  expect(api.sendMessage.mock.calls[0]?.[0]).toEqual({
+    msg: "caption",
+    attachments: [
+      { data: Buffer.from("hello"), filename: "document.txt", metadata: { totalSize: 5 } },
+    ],
+  });
+  context.loadUpload = async () => {
+    ctx.allowed.mockReturnValue(false);
+    return Buffer.from("no");
+  };
+  await expect(rt.send(dm, { text: "", media: { kind: "file", url } })).rejects.toThrow();
+  expect(api.sendMessage).toHaveBeenCalledTimes(1);
+});

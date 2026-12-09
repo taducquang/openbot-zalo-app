@@ -60,6 +60,9 @@ export interface DriverContext extends Connection {
   save(name: string, value: string): void;
   receive(event: InboundMessage): Promise<void>;
   allowed(chat: Chat): boolean;
+  /** Pin the provider account before listening or persisting a newly paired session. */
+  claimIdentity?(id: string): boolean;
+  loadUpload?(url: string): Promise<Buffer>;
   publicBaseUrl: string;
 }
 /** One runtime per registered connection. Secrets never cross the MCP boundary. */

@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { BridgeError } from "./errors";
-import type { Chat, Connection, InboundMessage, Route } from "./types";
+import type { Chat, Connection, InboundMessage, Provider, Route } from "./types";
 
 const migrations = [
   `
@@ -38,6 +38,26 @@ CREATE TABLE secrets (provider TEXT NOT NULL, connection TEXT NOT NULL, name TEX
     handle TEXT PRIMARY KEY, job TEXT NOT NULL, request TEXT NOT NULL, signature TEXT NOT NULL,
     offered INTEGER NOT NULL DEFAULT 0, UNIQUE(job,request)
   );`,
+  `CREATE TABLE connections (
+    provider TEXT NOT NULL CHECK(provider IN ('zalo-bot','zalo-oa','zalo-personal')),
+    connectionId TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0,1)),
+    externalId TEXT, PRIMARY KEY(provider, connectionId), UNIQUE(provider,externalId));
+   CREATE TRIGGER bridge_route_removed AFTER DELETE ON routes BEGIN
+    UPDATE bridge_jobs SET muted=1 WHERE provider=OLD.provider AND connection=OLD.connection
+      AND (phase!='done' OR outcome='outbound-claimed')
+      AND (scope=OLD.scope OR (OLD.scope='' AND NOT EXISTS(SELECT 1 FROM routes r WHERE r.provider=OLD.provider AND r.connection=OLD.connection AND r.scope=bridge_jobs.scope)));
+   END;
+   CREATE TRIGGER bridge_disabled AFTER UPDATE OF enabled ON connections WHEN NEW.enabled=0 BEGIN
+    UPDATE bridge_jobs SET muted=1 WHERE provider=NEW.provider AND connection=NEW.connectionId AND (phase!='done' OR outcome='outbound-claimed');
+   END;
+   CREATE TRIGGER bridge_send_revoked AFTER DELETE ON allowlist BEGIN
+    UPDATE bridge_jobs SET muted=1 WHERE outcome='outbound-claimed' AND provider=OLD.provider AND connection=OLD.connection AND scope=OLD.scope;
+   END;
+   CREATE TRIGGER bridge_send_rebound AFTER INSERT ON routes BEGIN
+    UPDATE bridge_jobs SET muted=1 WHERE outcome='outbound-claimed' AND provider=NEW.provider AND connection=NEW.connection
+    AND (scope=NEW.scope OR (NEW.scope='' AND NOT EXISTS (SELECT 1 FROM routes r WHERE r.provider=NEW.provider AND r.connection=NEW.connection AND r.scope=bridge_jobs.scope)))
+    AND (agent!=NEW.agentId OR mode!=NEW.mode);
+   END;`,
 ];
 export const scope = (chat?: Chat) => (chat ? JSON.stringify([chat.kind, chat.id]) : "");
 export const HISTORY_LIMIT = 20;
@@ -71,6 +91,54 @@ export class Store {
   close() {
     this.db.close();
   }
+  connections(): (Connection & { enabled: number })[] {
+    return this.db
+      .query<{ provider: Provider; connectionId: string; enabled: number }, []>(
+        "SELECT provider,connectionId,enabled FROM connections ORDER BY provider,connectionId",
+      )
+      .all();
+  }
+  registered(c: Connection) {
+    return this.db
+      .query<{ enabled: number }, [string, string]>(
+        "SELECT enabled FROM connections WHERE provider=? AND connectionId=?",
+      )
+      .get(c.provider, c.connectionId);
+  }
+  register(c: Connection) {
+    return !!this.db
+      .query("INSERT OR IGNORE INTO connections(provider,connectionId) VALUES(?,?)")
+      .run(c.provider, c.connectionId).changes;
+  }
+  claimIdentity(c: Connection, id: string) {
+    return !!this.db
+      .query(
+        "UPDATE OR IGNORE connections SET externalId=? WHERE provider=? AND connectionId=? AND (externalId IS NULL OR externalId=?)",
+      )
+      .run(id, c.provider, c.connectionId, id).changes;
+  }
+  setEnabled(c: Connection, enabled: boolean) {
+    this.db
+      .query("UPDATE connections SET enabled=? WHERE provider=? AND connectionId=?")
+      .run(+enabled, c.provider, c.connectionId);
+  }
+  removeRoute(c: Connection, chat?: Chat) {
+    this.db
+      .query("DELETE FROM routes WHERE provider=? AND connection=? AND scope=?")
+      .run(c.provider, c.connectionId, scope(chat));
+  }
+  routes(c: Connection) {
+    return this.db
+      .query<Route & { scope: string }, [string, string]>(
+        "SELECT mode,agentId,scope FROM routes WHERE provider=? AND connection=? ORDER BY scope",
+      )
+      .all(c.provider, c.connectionId)
+      .map(({ scope: key, ...r }) => {
+        if (!key) return r;
+        const [kind, id] = JSON.parse(key);
+        return { ...r, chat: { kind, id } };
+      });
+  }
   setRoute(c: Connection, route: Route, chat?: Chat) {
     this.db
       .query("INSERT OR REPLACE INTO routes VALUES(?,?,?,?,?)")
@@ -92,6 +160,17 @@ export class Store {
     this.db
       .query("DELETE FROM allowlist WHERE provider=? AND connection=? AND scope=?")
       .run(c.provider, c.connectionId, scope(chat));
+  }
+  permissions(c: Connection) {
+    return this.db
+      .query<{ scope: string; everyMessage: number }, [string, string]>(
+        "SELECT scope,everyMessage FROM allowlist WHERE provider=? AND connection=? ORDER BY scope",
+      )
+      .all(c.provider, c.connectionId)
+      .map((row) => {
+        const [kind, id] = JSON.parse(row.scope);
+        return { chat: { kind, id }, everyMessage: !!row.everyMessage };
+      });
   }
   isAllowed(c: Connection, chat: Chat): boolean {
     return !!this.db

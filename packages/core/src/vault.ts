@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import { BridgeError } from "./errors";
 import type { Store } from "./store";
-import type { Connection } from "./types";
+import type { Connection, Provider } from "./types";
 
 export class Vault {
   readonly #key: Buffer;
@@ -12,6 +12,13 @@ export class Vault {
     if (!keyHex || !/^[a-f0-9]{64}$/i.test(keyHex))
       throw new BridgeError("configuration", "ENCRYPTION_KEY must encode 32 bytes as hex");
     this.#key = Buffer.from(keyHex, "hex");
+    // Reject a mistyped key before accepting any writes under a different key.
+    const existing = store.db
+      .query<{ provider: Provider; connectionId: string; name: string }, []>(
+        "SELECT provider,connection AS connectionId,name FROM secrets LIMIT 1",
+      )
+      .get();
+    if (existing) this.get(existing, existing.name);
   }
   put(c: Connection, name: string, value: string) {
     const id = [c.provider, c.connectionId, name] as const;
