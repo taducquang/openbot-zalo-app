@@ -1,6 +1,6 @@
 # Diagnose the running bridge
 
-The service continuously writes **one JSON object per diagnostic event to stdout**, tagged `"source":"openbot-zalo"`. This covers the whole service, not just Zalo Bot replies. No new port, database, API key, telemetry service or log upload is required. The feature starts recording when the **updated bridge** starts: the original v0.1.0 image cannot produce these records retroactively. Its [standalone bot trace](bot-trace.md) still works without upgrading.
+The service continuously writes **one JSON object per diagnostic event to stdout**, tagged `"source":"openbot-zalo"`. This covers the whole service, not just Zalo Bot replies. No new port, database, API key, telemetry service or log upload is required. The feature starts recording when **v0.2.0 or later** starts: the original v0.1.0 image cannot produce these records retroactively. Its [standalone bot trace](bot-trace.md) still works without upgrading.
 
 ## Find a new error
 

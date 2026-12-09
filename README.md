@@ -22,7 +22,7 @@ For live errors, see [app-wide diagnostic logs](docs/diagnostics.md): all three 
 [GitHub Releases](https://github.com/taducquang/openbot-zalo-app/releases) provides ready-to-load Linux Docker images for **amd64** and **arm64**. In an empty directory, select your platform and verify the archive before loading it:
 
 ```sh
-tag=v0.1.0  # select the release to install
+tag=v0.2.0  # select the release to install
 arch=arm64  # use amd64 on x86-64
 archive="openbot-zalo-app-$tag-linux-$arch.tar.gz"
 gh release download "$tag" -R taducquang/openbot-zalo-app -p "$archive" -p SHA256SUMS
