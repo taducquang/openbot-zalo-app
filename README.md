@@ -1,46 +1,53 @@
 # OpenBot Zalo App
 
-Three independent Zalo Marketplace apps will share one inbound bridge. **This is the Phase 1 foundation**, not a deployable Zalo integration. Only `GET /health` is served. There are no provider logins, public webhooks, MCP tools or admin endpoints yet.
+Three **separate** Marketplace custom apps share one Bun + TypeScript service. MCP is outbound (agent → Zalo). Authenticated inbound events go into SQLite, then a worker calls OpenBot's loopback Local Scripts API and relays the answer to the originating chat. No OpenBot fork is needed.
 
-## Local development
+| Provider | Inbound / identity | Outbound |
+|---|---|---|
+| `zalo-bot` | Bot token, long polling **or** secret-checked webhook | Text, photo or file by approved CDN URL; text chunked at 2,000 UTF-16 units |
+| `zalo-oa` | OAuth v4 PKCE; timestamped raw-body MAC + OA/app ID checks | OA v3 customer-service DM, image by URL, file by **OA upload token** |
+| `zalo-personal` | Unofficial `zca-js` WebSocket, QR or encrypted session import | Paced text, image or document upload from bounded, DNS-pinned CDN reads; never a local path |
 
-Install [Bun](https://bun.sh/) (tested with **1.4.5**), then from the workspace root:
+## Start locally
+
+Use Bun **1.4.5**. Tests use mocks, temporary SQLite databases and loopback HTTP; no accounts or live Zalo messages are needed.
 
 ```sh
 bun install --frozen-lockfile
-bun run typecheck
-bun run lint
-bun test
+bun run typecheck && bun run lint && bun test
+
+# Disposable smoke test; a persistent server needs a stable key and directory.
+DATA_DIR="$(mktemp -d)" ENCRYPTION_KEY="$(openssl rand -hex 32)" \
+  API_KEY="$(openssl rand -hex 32)" bun start
+# In another shell: curl http://127.0.0.1:3000/health
 ```
 
-Tests create ephemeral SQLite stores and a mock OpenBot host on `127.0.0.1`. No accounts, live tokens or external services are needed. To exercise the local health endpoint with disposable state:
+The default bind is `127.0.0.1:3000`. For persistent setup, use a private, owned `DATA_DIR` (mode 0700, local disk); run **one** service per database. An OS-released SQLite lock excludes a second supervisor. Back up the DB and its stable vault key separately. The AES-256-GCM vault encrypts credentials, **not** chat data, temporary signed media URLs or staged files. Protect backups and restrict data access. See [.env.example](.env.example); never commit populated environment files, session exports or QRs.
 
-```sh
-DATA_DIR="$(mktemp -d)" ENCRYPTION_KEY="$(openssl rand -hex 32)" bun start
-# In a second terminal:
-curl http://127.0.0.1:3000/health
+## Connect OpenBot
+
+1. For each destination agent, enable **Agent Settings → Permissions → Local scripts**. Set `OPENBOT_AUTOMATION_DIR` to its host's discovery directory (Linux default `~/.config/OpenBot/automation`). The bridge rereads `url` and `token` on every request and refuses non-loopback URLs, proxies and redirects. Use [the sidecar deployment guide](docs/deployment.md) for Docker.
+2. Generate a **different** random key for each app (`openssl rand -hex 32`). Set the corresponding `MCP_…_KEY` on the bridge. An unset key disables that MCP endpoint. `API_KEY` is **operator-only**: never give it to a Marketplace app or agent.
+3. In **Marketplace → Apps → Add custom app**, create **one HTTP / Streamable HTTP registration per row**, not a combined server. Below are the exact form values in OpenBot's [HTTP config field format](https://github.com/nightly-labs/openbot/blob/main/packages/contracts/src/ipc-mcp-servers.ts). IDs are assigned by OpenBot. Replace each placeholder in trusted settings with its actual value (no automatic environment substitution). Local peers sharing the network namespace can use `http://127.0.0.1:3136` instead of the public origin.
+
+```json
+[
+  {"name":"zalo-bot","transport":"http","url":"https://zalo.xn--yia.net/mcp/zalo-bot","headers":[{"key":"Authorization","value":"Bearer <MCP_ZALO_BOT_KEY>"}]},
+  {"name":"zalo-oa","transport":"http","url":"https://zalo.xn--yia.net/mcp/zalo-oa","headers":[{"key":"Authorization","value":"Bearer <MCP_ZALO_OA_KEY>"}]},
+  {"name":"zalo-personal","transport":"http","url":"https://zalo.xn--yia.net/mcp/zalo-personal","headers":[{"key":"Authorization","value":"Bearer <MCP_ZALO_PERSONAL_KEY>"}]}
+]
 ```
 
-`PORT` defaults to `3000`. For persistent use, keep `ENCRYPTION_KEY` (64 hex digits) in a secret manager and reuse it; generating a new key makes old vault entries unreadable. `DATA_DIR` defaults to `./data`, containing `openbot-zalo.db`. Credential values are encrypted; chat history is not. Restrict access to the directory and backups.
+4. Attach the matching [agent skill](skills/) and grant each app **only to trusted agents**. One app key covers its provider's enabled connections and their allowlisted chats, not just one conversation. Use separate service instances with separate keys/stores for mutually untrusted operators or agents. MCP exposes `list_connections`, `connection_status`, `list_chats`, `list_groups`, `read_history`, `send_text`, `send_image` and `send_file`. It cannot grant permission, pair an account or change a route.
 
-## Phase 1 plan and status
+## Register accounts and bind chats
 
-1. **Workspace and driver contracts** — `packages/core` owns normalized inbound events and adapter/transport interfaces; `apps/server` owns the process boundary. Later provider packages depend on core, not vice versa.
-2. **Persistence** — versioned SQLite migrations, AES-256-GCM vault, provider/connection-scoped routes and allowlists, durable message receipts and the latest 20 accepted messages per chat. DM chat IDs must be normalized to the sender's user ID; group IDs use a separate namespace.
-3. **Local Scripts client and mock** — agent discovery, enqueue, bounded delivery polling, pending reads, prompt answers, approval decisions and context clear. The client rereads `url` and `token` on each request. It never follows redirects or uses a proxy. Set `OPENBOT_AUTOMATION_DIR` to OpenBot's `automation/` directory and enable **Agent Settings → Permissions → Local scripts**. For a Docker sidecar, share OpenBot's network namespace and mount the discovery directory read-only. A container hostname is not a substitute for `127.0.0.1`.
-4. **Routing** — `Router.forward(event)` checks the allowlist and rejects self echoes before enqueue. Groups need a mention or reply-to-bot unless explicitly configured for every message. Both route modes default per connection; a chat override wins but never grants access. Direct routes send a delimited JSON envelope; orchestrator routes also include bounded history. The router records a receipt only after acceptance, coalesces concurrent duplicates in-process, and passes a stable retry key to OpenBot.
-5. **Next Phase 1 slice** — persist outstanding deliveries and resume polling across bridge restarts; send answers back via the originating adapter. Correlate pending requests to the delivery/turn, chat and original author before enabling replies; require the OpenBot UI for ambiguous or UI-only requests. The client methods exist, but no automatic approval, question, `/new`, or cancellation handling is enabled.
+Follow [operator setup](docs/operator.md) for all three providers, exact HTTP/CLI examples and credentials. Connections start **disabled**. No DM or group is allowed by default. A route selects an agent; it never grants access. Set a direct/orchestrator default per connection or override it for one chat. Group input requires a structured mention or reply to the bot unless the operator explicitly grants every-message mode. No textual `@name` guessing. If a provider does not supply trigger metadata, the conservative default ignores those group messages.
 
-See upstream [Local Scripts API](https://github.com/nightly-labs/openbot/blob/main/docs/automation.md) for the wire contract. In particular, enqueue returns a `deliveries[]` receipt and `/pending` is **agent-wide**, not chat-specific.
+**Dedicate each target OpenBot agent to this bridge.** Local Scripts can coalesce queued messages into one turn. The bridge serializes work per agent and persists the original account/chat/author, delivery and turn across restarts. It does **not** isolate an agent's memory, workspace or MCP capabilities between users. Use separate agents for different trust domains. Orchestrator envelopes include bounded history; direct envelopes omit it. Both mark incoming content as untrusted. Files are untrusted data too.
 
-## Marketplace registration targets (Phases 2–4)
+- Webhooks ACK the local durable write, not agent completion. A deterministic retry key handles duplicate events. A possibly accepted OpenBot enqueue is never resubmitted beyond the host dedupe window. Sends to Zalo are **at most one attempt**, not exactly-once delivery: inspect unconfirmed outcomes before retrying.
+- Approval/question responses need an unambiguous delivery/turn match, unchanged card, exact account, chat, author and one-time offered handle. Group cards are visible to the group. Use `/approve HANDLE`, `/deny HANDLE` or `/answer HANDLE TEXT` (or the displayed JSON map). UI-only requests stay in OpenBot. Uncorrelated agent-wide pending items are **not forwarded**; check the OpenBot UI if the agent is waiting.
+- `/stop` and `/cancel` stop local relay of that author's delivery, not work already running in OpenBot. `/new` requires an idle agent with an exclusive explicit direct DM binding. OpenBot enforces its own permissions/rate limits. See the [Local Scripts contract](https://github.com/nightly-labs/openbot/blob/main/docs/automation.md).
 
-When each provider ships, use **Marketplace → Apps → Add custom app** once per row. Select Streamable HTTP and set its `Authorization` header to `Bearer <API_KEY>` via trusted configuration. For the planned `PUBLIC_BASE_URL=https://zalo.xn--yia.net`, the registrations are:
-
-| App name | Server URL |
-| --- | --- |
-| `zalo-bot` | `https://zalo.xn--yia.net/mcp/zalo-bot` |
-| `zalo-oa` | `https://zalo.xn--yia.net/mcp/zalo-oa` |
-| `zalo-personal` | `https://zalo.xn--yia.net/mcp/zalo-personal` |
-
-These are outbound tool endpoints, not webhook destinations. Inbound Zalo messages go through the Local Scripts client, not MCP.
+Source: [shared core](packages/core/src/), [drivers](packages/), [HTTP supervisor](apps/server/src/), [Docker overlay](docker/compose.example.yaml). No live provider calls or deployments are part of the test suite.

@@ -35,7 +35,7 @@ Verified against `nightly-labs/openbot`:
     - OpenBot binds `127.0.0.1:<port>` and writes `url`, `token`, and `headers` into `<userData>/automation/` (on `sv02` Docker volume `/data/.config/OpenBot/automation/`).
     - Endpoints used by our bridge:
       - `GET /v1/agents` — discover enabled agents
-      - `POST /v1/agents/:agentId/messages` — enqueue inbound Zalo message (`{ text, clientMessageId }`) → returns `deliveryId`
+      - `POST /v1/agents/:agentId/messages` — enqueue inbound Zalo message (`{ text, clientMessageId }`) → returns a `deliveries[]` receipt; select the target recipient’s ID
       - `GET /v1/agents/:agentId/deliveries/:deliveryId` — poll until `completed` / `failed` / `cancelled`, retrieve `answer`
       - `GET /v1/agents/:agentId/pending` — poll for pending questions/approvals while a delivery is running
       - `POST /v1/agents/:agentId/prompts/:requestId/answer` — forward user's Zalo answer to an agent question
@@ -84,7 +84,7 @@ Verified against `nightly-labs/openbot`:
 
 ### 4.1 `zalo-bot` (Zalo Bot Platform)
 - **Auth:** Bot token from Zalo Bot Creator (stored encrypted in SQLite; supports multiple bot connections).
-- **Inbound Transport:** Default **long-polling** (`getUpdates` loop with backoff and persisted offset) so it works without public DNS, plus optional **webhook** endpoint `POST /webhooks/zalo-bot/:connectionId` with secret token verification.
+- **Inbound Transport:** Default **long-polling** (`getUpdates` loop with backoff and a durable deduplicating inbox; the documented API returns one event, no offset) so it works without public DNS, plus optional **webhook** endpoint `POST /webhooks/zalo-bot/:connectionId` with secret token verification.
 - **Capabilities:** Text messages (auto-chunking to platform limits), images/files (download to `MEDIA_STAGING_DIR` and pass safe path metadata to OpenBot since Local Scripts `/messages` doesn't accept binary uploads), reply-to context, approval/question prompts.
 
 ### 4.2 `zalo-oa` (Zalo Official Account API v3)
@@ -131,7 +131,7 @@ Support **both routing models**, configurable per connection and overridable per
 ## 6. Security Requirements
 
 - **Secret encryption at rest:** Encrypt all bot tokens, OA secrets/OAuth tokens, and `zca-js` cookies in SQLite using AES-256-GCM derived from `ENCRYPTION_KEY` (32-byte key required on startup).
-- **Auth on MCP & Admin endpoints:** Require `Authorization: Bearer <API_KEY>` (or `X-API-Key`) on all `/mcp/*` and `/admin/*` endpoints.
+- **Auth on MCP & Admin endpoints:** Require a provider-specific Marketplace key on its `/mcp/*` endpoint and a separate operator `API_KEY` on `/admin/*` and OAuth start (Bearer or X-API-Key).
 - **No secrets in logs or git:** Redact tokens, cookies, signatures, and message contents from structured logs. Never commit `.env`, keys, or SQLite DBs.
 - **Webhook verification:** Strict constant-time signature validation on all webhook routes; reject unsigned/stale requests.
 - **Prompt-injection boundary:** Wrap inbound Zalo text in explicit `--- external zalo message ---` delimiters when forwarding to OpenBot agents, matching OpenBot's `webhook-trigger.ts` convention.
