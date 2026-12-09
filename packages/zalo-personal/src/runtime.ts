@@ -1,0 +1,243 @@
+import {
+  CloseReason,
+  type Credentials,
+  type Message,
+  LoginQRCallbackEventType as Qr,
+  ThreadType,
+} from "zca-js";
+import type { Chat, DriverContext, ProviderRuntime } from "../../core/src/types";
+import { readSession, sessionKey } from "./credentials";
+import { normalize } from "./message";
+import type { Client, Session } from "./sdk";
+
+const defaults = {
+  pace: 2000,
+  backoff: 1000,
+  heartbeat: 60_000,
+  timeout: 20_000,
+  random: Math.random,
+};
+class PersonalError extends Error {
+  override name = "PersonalError";
+}
+export function makeRuntime(
+  ctx: DriverContext,
+  sdk: Client,
+  options = defaults,
+): Required<Pick<ProviderRuntime, "start" | "stop" | "status" | "pair" | "send">> {
+  let state = "stopped",
+    detail = "",
+    generation = 0,
+    failures = 0;
+  let api: Session | undefined, timer: ReturnType<typeof setTimeout> | undefined;
+  let qr: string | undefined, abortQR: (() => unknown) | undefined;
+  let queue = Promise.resolve(),
+    queued = 0,
+    nextSend = 0;
+  function report(s: string, d = "") {
+    state = s;
+    detail = d;
+  }
+  function after(ms: number, fn: () => void) {
+    clearTimeout(timer);
+    timer = setTimeout(fn, ms);
+    timer.unref();
+  }
+  function reset() {
+    ++generation;
+    clearTimeout(timer);
+    qr = undefined;
+    const abort = abortQR,
+      old = api;
+    abortQR = undefined;
+    api = undefined;
+    abort?.();
+    old?.listener.stop();
+  }
+  function retry(id: number) {
+    if (id !== generation) return;
+    reset();
+    report("reconnecting");
+    const delay = Math.min(60_000, options.backoff * 2 ** Math.min(failures++, 10));
+    after(delay * (0.5 + options.random() * 0.5), () => void connect());
+  }
+  function listen(session: Session, id: number) {
+    if (id !== generation) return;
+    const ownId = session.getOwnId();
+    if (typeof ownId !== "string" || !ownId || ownId === "0")
+      throw new PersonalError("Missing account identity");
+    api = session;
+    report("connecting");
+    const ws = session.listener;
+    const beat = async () => {
+      if (id !== generation) return;
+      after(options.timeout, () => retry(id));
+      try {
+        await session.keepAlive();
+        if (id !== generation) return;
+        failures = 0;
+        detail = `Last heartbeat: ${new Date().toISOString()}`;
+        after(options.heartbeat, () => void beat());
+      } catch {
+        retry(id);
+      }
+    };
+    ws.on("connected", () => {
+      if (id !== generation) return;
+      report("connected");
+      after(options.heartbeat, () => void beat());
+    });
+    ws.on("closed", (reason) => {
+      if (id !== generation) return;
+      if (reason === CloseReason.DuplicateConnection || reason === CloseReason.KickConnection) {
+        reset();
+        report("disconnected", "Resolve competing login or kick before restarting");
+      } else retry(id);
+    });
+    // Keep an error handler on retired emitters (late Node 'error' events throw otherwise).
+    ws.on("error", () => retry(id));
+    ws.on("message", async (m: Message) => {
+      if (id !== generation || state !== "connected") return;
+      try {
+        const event = normalize(ctx, ownId, m);
+        if (event && ctx.allowed(event.chat)) await ctx.receive(event);
+      } catch {
+        if (id === generation) detail = "Inbound delivery failed";
+      }
+    });
+    after(options.timeout, () => retry(id));
+    ws.start({ retryOnClose: false });
+  }
+  async function connect() {
+    const id = ++generation;
+    report("connecting");
+    let credentials: Credentials;
+    try {
+      const raw = ctx.secret(sessionKey);
+      if (raw === null) {
+        report("unpaired");
+        return;
+      }
+      credentials = readSession(raw);
+    } catch {
+      report("setup_required", "Cannot read session credentials");
+      return;
+    }
+    try {
+      listen(await sdk.login(credentials), id);
+    } catch {
+      retry(id);
+    }
+  }
+  async function pairLogin(id: number) {
+    let credentials: Credentials | undefined;
+    try {
+      const session = await sdk.loginQR({}, (event) => {
+        if (id !== generation) {
+          event.actions?.abort();
+          return;
+        }
+        switch (event.type) {
+          case Qr.QRCodeGenerated:
+            abortQR = event.actions.abort;
+            qr = `data:image/png;base64,${event.data.image}`;
+            break;
+          case Qr.QRCodeScanned:
+            qr = undefined;
+            report("confirm_on_phone");
+            break;
+          case Qr.QRCodeExpired:
+          case Qr.QRCodeDeclined:
+            reset();
+            report("pair_failed", "QR expired or declined");
+            break;
+          case Qr.GotLoginInfo:
+            qr = undefined;
+            credentials = event.data;
+            break;
+        }
+      });
+      if (id !== generation) return;
+      qr = undefined;
+      abortQR = undefined;
+      if (!credentials) throw new PersonalError("Missing session");
+      ctx.save(sessionKey, JSON.stringify(credentials));
+      listen(session, id);
+    } catch {
+      if (id === generation) {
+        reset();
+        report("pair_failed", "Pairing failed; retry from protected setup");
+      }
+    }
+  }
+  function allowed(chat: Chat) {
+    if (!ctx.allowed(chat)) throw new PersonalError("Chat not allowlisted");
+  }
+  return {
+    async start() {
+      if (
+        ["stopped", "unpaired", "disconnected", "setup_required", "pair_failed"].includes(state)
+      ) {
+        failures = 0;
+        await connect();
+      }
+    },
+    async stop() {
+      reset();
+      failures = 0;
+      report("stopped");
+    },
+    status() {
+      return detail ? { state, detail } : { state };
+    },
+    async pair() {
+      if (["stopped", "unpaired", "setup_required"].includes(state)) {
+        reset();
+        report("pairing");
+        const id = generation;
+        after(120_000, () => {
+          reset();
+          report("pair_failed", "Pairing timed out");
+        });
+        void pairLogin(id);
+      }
+      return qr ? { state, qr } : { state };
+    },
+    async send(chat, body) {
+      const dest = { ...chat },
+        text = body.text,
+        id = generation,
+        session = api;
+      allowed(dest);
+      if (body.media || !text?.trim()) throw new PersonalError("Only nonempty text is supported");
+      if (!session || state !== "connected") throw new PersonalError("Account is offline");
+      if (queued >= 20) throw new PersonalError("Send queue is full");
+      queued++;
+      const task = queue
+        .then(async () => {
+          if (id !== generation) throw new PersonalError("Connection changed");
+          const delay = nextSend - performance.now();
+          if (delay > 0) await Bun.sleep(Math.ceil(delay));
+          if (id !== generation || state !== "connected")
+            throw new PersonalError("Account is offline");
+          allowed(dest);
+          nextSend = performance.now() + options.pace;
+          try {
+            await session.sendMessage(
+              text,
+              dest.id,
+              dest.kind === "group" ? ThreadType.Group : ThreadType.User,
+            );
+          } catch {
+            throw new PersonalError("Personal message send failed");
+          }
+        })
+        .finally(() => {
+          queued--;
+        });
+      // Each caller observes its own error; a rejected send must not poison the queue.
+      queue = task.catch(() => {});
+      return task;
+    },
+  };
+}
