@@ -11,6 +11,8 @@ bun run admin status zalo-bot support
 
 ### Bot Platform
 
+For an empty connection list or a missing reply, record a short [local bot trace](bot-trace.md). It works on v0.1.0 and does not require sharing identifiers, credentials, or operator access.
+
 Registration body:
 
 ```json

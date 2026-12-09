@@ -13,3 +13,5 @@ description: Use the Zalo Bot Platform Marketplace app to check bot connections,
 4. Send only to the intended recipient on the user's instruction. For example, `send_text` takes `{"connectionId":"support-bot","chat":{"kind":"dm","id":"123"},"text":"Your request is ready."}`; replace the example IDs with discovered values. For media use a dedicated tool advertised by `tools/list`, passing a permitted Zalo CDN HTTPS `url`. Do not supply a local path, download an arbitrary URL, or assume a file was sent as an image.
 
 A send error is not proof of non-delivery; do not retry blindly. If the bot is unavailable or the chat is not allowlisted, ask the operator to check the connection in protected setup. The Marketplace key cannot change bot tokens, routes, or permissions.
+
+If the bot is missing or does not reply, the operator can run the [private-data-free bot trace](../../docs/bot-trace.md) locally. Request only its fixed diagnostic lines, never credentials, shell access or a database export.
