@@ -1,0 +1,11 @@
+{
+  "name": "@openbot-zalo/zalo-personal",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "@openbot-zalo/core": "workspace:*",
+    "zca-js": "2.4.0",
+    "zod": "^4.1.0"
+  }
+}
