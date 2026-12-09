@@ -1,0 +1,37 @@
+name: Issue checks
+on:
+  issues:
+    types: [opened, reopened, labeled]
+
+permissions: {}
+
+jobs:
+  check:
+    # A public report alone must not be able to spend a full build on demand.
+    # Trusted reports run automatically; triagers can request a run for any issue.
+    if: >-
+      (github.event.action == 'labeled' && github.event.label.name == 'run-checks') ||
+      (github.event.action != 'labeled' &&
+       contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association))
+    permissions:
+      contents: read
+    uses: ./.github/workflows/check.yml
+
+  reply:
+    needs: check
+    if: ${{ !cancelled() && (needs.check.result == 'success' || needs.check.result == 'failure') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      issues: write
+    steps:
+      # No checkout, no issue text, no execution of instructions supplied by the reporter.
+      - name: Link the result to the requesting issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          RESULT: ${{ needs.check.result }}
+        run: |
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+          gh issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" \
+            --body "Offline checks: **$RESULT** on default-branch commit \`$GITHUB_SHA\`. [View the run]($url). This tested repository code, not the report's reproduction steps or a live provider."

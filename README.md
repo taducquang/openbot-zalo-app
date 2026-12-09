@@ -8,6 +8,13 @@ Three **separate** Marketplace custom apps share one Bun + TypeScript service. M
 | `zalo-oa` | OAuth v4 PKCE; timestamped raw-body MAC + OA/app ID checks | OA v3 customer-service DM, image by URL, file by **OA upload token** |
 | `zalo-personal` | Unofficial `zca-js` WebSocket, QR or encrypted session import | Paced text, image or document upload from bounded, DNS-pinned CDN reads; never a local path |
 
+## Automated checks and alerts
+
+- **Code and schedule:** [Offline checks](https://github.com/taducquang/openbot-zalo-app/actions/workflows/check.yml) runs on pushes, PRs, and daily at **04:17 UTC**. To run it now, use **Actions → Offline checks → Run workflow**. It installs locked dependencies, typechecks, lints, runs the offline tests, and builds the Docker image.
+- **GitHub Issues:** Opening or reopening a report by an owner, member or collaborator triggers the same checks against the default branch. For any other report, a maintainer or triager can apply the [`run-checks` label](https://github.com/taducquang/openbot-zalo-app/labels/run-checks). Remove and reapply it to request another run. Actions comments on the issue with the tested commit and result. It never executes issue text, fixes code, or closes the report.
+- **Failure alerts:** A failed or timed-out default-branch check or release opens a [tracking issue](https://github.com/taducquang/openbot-zalo-app/issues). There is at most one open bot alert per workflow; close it after resolving the problem. PR-only failures stay on the PR. To receive notifications, enable **Watch → Custom → Issues** on GitHub.
+- These are repository checks, **not production monitoring**. The container's `/health` probe checks process liveness, not Zalo or OpenBot availability.
+
 ## Releases
 
 [GitHub Releases](https://github.com/taducquang/openbot-zalo-app/releases) provides ready-to-load Linux Docker images for **amd64** and **arm64**. In an empty directory, select your platform and verify the archive before loading it:
