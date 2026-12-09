@@ -161,6 +161,8 @@ Work incrementally with tests passing at every phase:
 ## 8. Working Agreements for AI Agents
 
 - **Verify before assuming:** Check official Zalo API docs and `nightly-labs/openbot` (`docs/automation.md`, `src/backend/messaging/messaging-types.ts`) when in doubt.
+- **Milestones:** Continue through the roadmap without waiting for milestone confirmation. This does not authorize deployment or live Zalo messages.
 - **Small, verified commits:** Keep PRs/commits focused per phase; always run `bun run typecheck`, `bun run lint`, and `bun test` before committing.
+- **Final code review:** Once implementation is complete and the project checks pass, ask both Polly and Debby to review the code.
 - **No live destructive side effects:** Never deploy directly to `sv02` or send live Zalo messages unless explicitly instructed by the user.
 - **Document setup clearly:** Keep `README.md` updated with exact OpenBot Marketplace Custom App registration JSON/URLs for all 3 providers (`zalo-bot`, `zalo-oa`, `zalo-personal`).
