@@ -230,6 +230,16 @@ export class Bridge {
       !!this.db.query("SELECT 1 FROM bridge_jobs WHERE key=? AND muted=0").get(j.key)
     );
   }
+  private hold(j: Job, outcome: string) {
+    this.db.transaction(() => {
+      this.db
+        .query(
+          "UPDATE bridge_jobs SET phase='held',outcome=?,muted=1,event=NULL,body=NULL WHERE key=? AND phase=?",
+        )
+        .run(outcome, j.key, j.phase);
+      this.db.query("DELETE FROM bridge_interactions WHERE job=?").run(j.key);
+    })();
+  }
   private finish(j: Job, outcome: string) {
     return this.db.transaction(() => {
       const changed = this.db
@@ -317,17 +327,17 @@ export class Bridge {
     if (!this.authorized(j) || Date.now() - j.started >= RETRY_WINDOW) {
       // An earlier POST might have succeeded. Never reuse the agent slot for a different chat
       // or replay beyond OpenBot's idempotency window. Operator must reconcile this agent.
-      this.db
-        .query(
-          "UPDATE bridge_jobs SET phase='held',outcome='enqueue-unknown',body=NULL,event=NULL WHERE key=? AND phase='submit'",
-        )
-        .run(j.key);
+      this.hold(j, "enqueue-unknown");
       return;
     }
     let id: string;
     try {
       id = await this.client.enqueue(j.agent, j.body, j.key);
     } catch (err) {
+      if (err instanceof BridgeError && err.code === "protocol") {
+        this.hold(j, "ambiguous-receipt"); // An accepted POST with no trustworthy delivery ID.
+        return;
+      }
       // Only an explicit rejection of the *first* POST rules out prior acceptance.
       if (
         first &&
@@ -346,11 +356,7 @@ export class Bridge {
           .query("SELECT 1 FROM bridge_jobs WHERE agent=? AND delivery=? AND key!=?")
           .get(j.agent, id, j.key)
       ) {
-        this.db
-          .query(
-            "UPDATE bridge_jobs SET phase='held',outcome='ambiguous-delivery',body=NULL,event=NULL WHERE key=?",
-          )
-          .run(j.key);
+        this.hold(j, "ambiguous-delivery");
         return;
       }
       this.db
@@ -367,7 +373,8 @@ export class Bridge {
       d = await this.client.delivery(j.agent, j.delivery);
     } catch (err) {
       if (err instanceof BridgeError && err.status === 404) {
-        this.finish(j, "delivery-gone");
+        // A gone or foreign receipt is not proof that the queued work finished.
+        this.hold(j, "delivery-gone");
         return;
       }
       throw err;

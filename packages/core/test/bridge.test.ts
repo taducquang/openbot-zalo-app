@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  BridgeError,
   type Chat,
   type Connection,
   type InboundMessage,
@@ -427,4 +428,21 @@ test("opening a phase-one database migrates in place without resubmitting legacy
   await say(alice, "new message");
   await bridge.tick();
   expect(host.enqueue).toHaveBeenCalledTimes(1);
+});
+
+test("a missing receipt holds the agent slot across restart; a later chat never joins unknown work", async () => {
+  allow(alice);
+  allow(group);
+  await bridge.receive(alice);
+  await bridge.tick();
+  host.delivery.mockRejectedValueOnce(new BridgeError("automation", "gone", 404));
+  await bridge.receive(group);
+  await bridge.tick();
+  restart();
+  await bridge.tick();
+  expect(host.enqueue).toHaveBeenCalledTimes(1);
+  expect(send).not.toHaveBeenCalled();
+  expect(
+    store.db.query("SELECT outcome,event,muted FROM bridge_jobs WHERE phase='held'").get(),
+  ).toEqual({ outcome: "delivery-gone", event: null, muted: 1 });
 });

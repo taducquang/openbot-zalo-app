@@ -14,7 +14,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { createMediaStager } from "../src/media";
+import { createMediaStager, createUploadReader } from "../src/media";
 import type { InboundMessage } from "../src/types";
 
 const host = "f10-zpcloud.zdn.vn";
@@ -268,4 +268,13 @@ test("file-count quota holds even for many tiny files left by a previous run", a
   expect(await createMediaStager(dir, io)(event)).toEqual(textOnly);
   expect(io.resolve4).not.toHaveBeenCalled();
   expect(await readdir(dir)).toHaveLength(256);
+});
+
+test("SDK upload reader never accepts paths and removes the private staging file after reading", async () => {
+  const io = network(),
+    read = createUploadReader(dir, io);
+  await expect(read("/tmp/not-a-media-url")).rejects.toThrow("unavailable");
+  expect(io.request).not.toHaveBeenCalled();
+  expect((await read(url)).toString()).toBe("picture bytes");
+  expect(await readdir(dir)).toEqual([]);
 });

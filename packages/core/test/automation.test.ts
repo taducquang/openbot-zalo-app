@@ -70,3 +70,19 @@ test("router enqueues one OpenBot turn for concurrent copies of an allowed event
     store.close();
   }
 });
+
+test("a single-agent enqueue requires one unambiguous delivery", async () => {
+  const receipt = { id: "one", recipientAgentId: "ada" };
+  const broken = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: () =>
+      Response.json({ messageId: "m", deliveries: [receipt, { ...receipt, id: "two" }] }),
+  });
+  try {
+    await writeFile(join(dir, "url"), broken.url.origin);
+    await expect(client.enqueue("ada", "hello", "id")).rejects.toMatchObject({ code: "protocol" });
+  } finally {
+    await broken.stop(true);
+  }
+});
