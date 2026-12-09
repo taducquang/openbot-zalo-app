@@ -10,6 +10,7 @@ import {
   ThreadType,
   UserMessage,
 } from "zca-js";
+import { Diagnostics } from "../../core/src/diagnostics";
 import type { Chat, DriverContext, InboundMessage } from "../../core/src/types";
 import { createRuntime } from "../src";
 import { makeRuntime } from "../src/runtime";
@@ -39,8 +40,10 @@ function context() {
 }
 function fixture(
   options: { pace?: number; backoff?: number; heartbeat?: number; timeout?: number } = {},
+  diagnostics?: Diagnostics,
 ) {
   const { ctx, secrets } = context();
+  if (diagnostics) Object.assign(ctx, { diagnostics });
   secrets.set("session", JSON.stringify(sample));
   const ws = Object.assign(new EventEmitter(), {
     start: mock(() => {
@@ -335,4 +338,36 @@ test("personal media stays within the allowed thread and only passes buffers to 
   };
   await expect(rt.send(dm, { text: "", media: { kind: "file", url } })).rejects.toThrow();
   expect(api.sendMessage).toHaveBeenCalledTimes(1);
+});
+
+test("personal SDK inbound errors and listener reconnects log categories, never SDK payloads", async () => {
+  const lines: string[] = [];
+  const f = fixture({}, new Diagnostics("info", (s) => lines.push(s)));
+  await f.rt.start();
+  await until(() => f.rt.status().state === "connected");
+  f.ctx.allowed.mockReturnValue(true);
+  f.ctx.receive.mockRejectedValueOnce(new Error("private-canary inbound error"));
+  f.ws.emit(
+    "message",
+    new UserMessage("account", data({ idTo: "account", content: "private-canary text" })),
+  );
+  await until(() => lines.some((l) => JSON.parse(l).event === "personal.receive"));
+  f.ws.emit("error", new Error("private-canary session, cookie and peer"));
+  const rows = lines.map((l) => JSON.parse(l));
+  expect(rows).toContainEqual(
+    expect.objectContaining({
+      event: "personal.receive",
+      outcome: "failed",
+      provider: "zalo-personal",
+    }),
+  );
+  expect(rows).toContainEqual(
+    expect.objectContaining({
+      event: "personal.listener",
+      outcome: "retrying",
+      provider: "zalo-personal",
+    }),
+  );
+  expect(lines.join("")).not.toContain("private-canary");
+  expect(lines.join("")).not.toContain(sample.cookie[0]?.value ?? "test-only");
 });

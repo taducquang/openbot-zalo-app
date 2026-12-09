@@ -1,5 +1,10 @@
 import { expect, mock, test } from "bun:test";
-import type { DriverContext, Http, InboundMessage } from "@openbot-zalo/core";
+import {
+  Diagnostics,
+  type DriverContext,
+  type Http,
+  type InboundMessage,
+} from "@openbot-zalo/core";
 import { createRuntime } from "../src";
 
 const key = "k".repeat(32);
@@ -116,4 +121,29 @@ test("send checks bot identity, uses documented media fields, chunks Unicode and
   await expect(rt.send(chat, { text: "x".repeat(2100) }, check)).rejects.toThrow("not-allowed");
   expect(calls.filter((x) => x[0] === "sendMessage")).toHaveLength(2);
   await rt.stop();
+});
+
+test("background diagnostics distinguish a polling failure from a normal no-update timeout", async () => {
+  const { ctx } = fixture(false);
+  const lines: string[] = [];
+  ctx.diagnostics = new Diagnostics("debug", (line) => lines.push(line));
+  let polls = 0;
+  const rt = createRuntime(ctx, async (url) => {
+    if (url.endsWith("getMe")) return Response.json({ ok: true, result: { id: "bot" } });
+    if (++polls === 1) return Response.json({ ok: false, error_code: 408 });
+    throw Error("private-canary provider URL and token");
+  });
+  try {
+    await rt.start();
+    for (let i = 0; i < 100 && rt.status().state !== "reconnecting"; i++) await Bun.sleep(3);
+    const retries = lines.map((s) => JSON.parse(s)).filter((r) => r.outcome === "retrying");
+    expect(retries).toEqual([
+      expect.objectContaining({ event: "bot.poll", provider: "zalo-bot", reason: "unavailable" }),
+    ]);
+    expect(polls).toBe(2);
+    expect(lines.join("")).not.toContain("private-canary");
+    expect(lines.join("")).not.toContain("test:token");
+  } finally {
+    await rt.stop();
+  }
 });

@@ -1,3 +1,4 @@
+import { Diagnostics, diagnosticLevel } from "@openbot-zalo/core";
 import { connectionPattern, providers } from "./config";
 
 const usage = `Usage: bun run admin COMMAND [PROVIDER CONNECTION_ID]
@@ -21,6 +22,7 @@ const ops = {
   held: ["GET", "/held"],
   reconcile: ["POST", "/held"],
 } as const;
+const diagnostics = new Diagnostics(diagnosticLevel(process.env.ZALO_LOG_LEVEL), console.error);
 async function main() {
   const [cmd, p, id, ...rest] = Bun.argv.slice(2);
   if (!cmd || cmd === "--help") {
@@ -72,10 +74,12 @@ async function main() {
     },
     ...(input && { body: await Bun.stdin.text() }),
     redirect: "error",
+    verbose: false,
     proxy: false,
     signal: AbortSignal.timeout(30_000),
   });
   if (!res.ok) {
+    diagnostics.record("client.admin", "rejected", { status: res.status });
     console.error(`Admin request rejected (HTTP ${res.status}).`);
     process.exitCode = 1;
     return;
@@ -83,7 +87,8 @@ async function main() {
   if (res.status !== 204) console.info(JSON.stringify(await res.json(), null, 2));
 }
 if (import.meta.main)
-  main().catch(() => {
+  main().catch((error) => {
+    diagnostics.record("client.admin", "failed", { error });
     console.error("Admin command failed. Check --help, API_KEY, endpoint and input.");
     process.exitCode = 1;
   });

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Store, Vault } from "@openbot-zalo/core";
+import { Diagnostics, Store, Vault } from "@openbot-zalo/core";
 import { createRuntime as bot } from "@openbot-zalo/zalo-bot";
 import { createRuntime as oa } from "@openbot-zalo/zalo-oa";
 import { createRuntime as personal } from "@openbot-zalo/zalo-personal";
@@ -22,23 +22,31 @@ const account = { provider: "zalo-bot", connectionId: "billing", credentials } a
 const path = "/admin/connections/zalo-bot/billing";
 let dir: string, conf: Config, store: Store, reg: Registry;
 let sent: { op: string; body: unknown }[];
-function makeReg() {
-  return new Registry(conf, store, new Vault(store, conf.encryptionKey), {
-    "zalo-bot": (ctx) =>
-      bot(ctx, async (url, init) => {
-        const op = url.split("/").at(-1) ?? "";
-        sent.push({ op, body: JSON.parse(String(init.body)) });
-        return Response.json({
-          ok: true,
-          result: op === "getMe" ? { id: "own" } : { message_id: "sent" },
-        });
-      }),
-    "zalo-oa": (ctx) =>
-      oa(ctx, async () => {
-        throw Error("network not expected");
-      }),
-    "zalo-personal": personal,
-  });
+function makeReg(diagnostics?: Diagnostics, failSend = false) {
+  return new Registry(
+    conf,
+    store,
+    new Vault(store, conf.encryptionKey),
+    {
+      "zalo-bot": (ctx) =>
+        bot(ctx, async (url, init) => {
+          const op = url.split("/").at(-1) ?? "";
+          sent.push({ op, body: JSON.parse(String(init.body)) });
+          if (failSend && op === "sendMessage")
+            throw Error("private-canary SDK error with recipient");
+          return Response.json({
+            ok: true,
+            result: op === "getMe" ? { id: "own" } : { message_id: "sent" },
+          });
+        }),
+      "zalo-oa": (ctx) =>
+        oa(ctx, async () => {
+          throw Error("network not expected");
+        }),
+      "zalo-personal": personal,
+    },
+    diagnostics,
+  );
 }
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "zalo-http-"));
@@ -245,4 +253,201 @@ test("real health listener acquires one supervisor lock and releases it on shutd
     await srv.stop();
   }
   lockDataDir(dbdir)();
+});
+
+test("HTTP and logical MCP failures are visible without recording input, even on HTTP 200", async () => {
+  const lines: string[] = [];
+  await reg.stop();
+  reg = makeReg(new Diagnostics("debug", (s) => lines.push(s)));
+  const privateValue = "private-canary";
+  const args = {
+    jsonrpc: "2.0",
+    id: privateValue,
+    method: "tools/call",
+    params: {
+      name: "send_text",
+      arguments: {
+        connectionId: privateValue,
+        chat: { kind: "dm", id: privateValue },
+        text: privateValue,
+      },
+    },
+  };
+  expect(
+    (
+      await call("/mcp/zalo-bot", "POST", botKey, args, {
+        Accept: "application/json, text/event-stream",
+        "X-Request-ID": privateValue,
+      })
+    ).status,
+  ).toBe(200);
+  // SDK rejects unknown tools before executing any app callback.
+  const invalid = { ...args, params: { name: privateValue, arguments: {} } };
+  expect(
+    (
+      await call("/mcp/zalo-bot", "POST", botKey, invalid, {
+        Accept: "application/json, text/event-stream",
+      })
+    ).status,
+  ).toBe(200);
+  expect(
+    (
+      await call("/admin/connections/zalo-bot/private-canary/credentials", "PUT", privateValue, {
+        password: privateValue,
+      })
+    ).status,
+  ).toBe(401);
+  expect(
+    (
+      await call(
+        "/oauth/zalo-oa/private-canary/callback?code=private-canary&state=private-canary",
+        "GET",
+        null,
+      )
+    ).status,
+  ).toBe(404);
+  expect((await call("/health", "GET", null)).status).toBe(200);
+  const rows = lines.map((s) => JSON.parse(s));
+  const tool = rows.find((r) => r.event === "mcp.send_text");
+  expect(tool).toMatchObject({ level: "warn", outcome: "rejected", provider: "zalo-bot" });
+  expect(rows.find((r) => r.event === "http.mcp" && r.request === tool.request)).toMatchObject({
+    status: 200,
+    method: "POST",
+  });
+  expect(new Set(rows.filter((r) => r.event === "mcp.rpc").map((r) => r.request)).size).toBe(2);
+  expect(rows.find((r) => r.event === "admin.credentials")).toMatchObject({
+    provider: "zalo-bot",
+    status: 401,
+  });
+  expect(rows.find((r) => r.event === "http.oauth-callback")).toMatchObject({
+    provider: "zalo-oa",
+    status: 404,
+  });
+  expect(rows.some((r) => r.event === "http.health")).toBe(false);
+  for (const sensitive of [privateValue, hookKey, botKey, oaKey, key])
+    expect(lines.join("")).not.toContain(sensitive);
+});
+
+test("a webhook, worker ticks, Local Scripts and an unconfirmed provider send share a private job alias", async () => {
+  const lines: string[] = [];
+  await reg.stop();
+  reg = makeReg(new Diagnostics("debug", (s) => lines.push(s)), true);
+  const host = await mockOpenBot(dir);
+  try {
+    await call("/admin/connections", "POST", key, account);
+    await call(`${path}/enable`, "POST");
+    const chat = { kind: "dm", id: "private-canary-peer" };
+    await call(`${path}/allowlist`, "PUT", key, { chat });
+    await call(`${path}/route`, "PUT", key, { chat, mode: "direct", agentId: "ada" });
+    const event = {
+      event_name: "message.text.received",
+      message: {
+        message_id: "private-canary-id",
+        date: Date.now(),
+        from: { id: chat.id, is_bot: false },
+        chat: { id: chat.id, chat_type: "PRIVATE" },
+        text: "private-canary text",
+      },
+    };
+    expect(
+      (
+        await call("/webhooks/zalo-bot/billing", "POST", null, event, {
+          "X-Bot-Api-Secret-Token": hookKey,
+        })
+      ).status,
+    ).toBe(200);
+    for (let i = 0; i < 5; i++) await reg.bridge.tick();
+    const rows = lines.map((s) => JSON.parse(s));
+    const intake = rows.find((r) => r.event === "bridge.intake" && r.outcome === "queued");
+    expect(intake.job).toMatch(/^[a-f0-9]{20}$/);
+    expect(rows.find((r) => r.event === "http.webhook").request).toBe(intake.request);
+    const job = rows.filter((r) => r.job === intake.job);
+    for (const event of ["automation.enqueue", "automation.delivery", "provider.send"]) {
+      expect(job.find((r) => r.event === event)?.provider).toBe("zalo-bot");
+      expect(job.find((r) => r.event === event)?.request).toBeUndefined();
+    }
+    expect(job.find((r) => r.event === "provider.send")).toMatchObject({
+      level: "error",
+      outcome: "unconfirmed",
+      reason: "unavailable",
+    });
+    expect(sent.filter((c) => c.op === "sendMessage")).toHaveLength(1);
+    const delivery = (await (await call(`${path}/deliveries`)).json())[0];
+    expect(delivery.outcome).toBe("outbound-claimed");
+    for (const sensitive of [
+      "private-canary",
+      "billing",
+      delivery.key,
+      credentials.botToken,
+      hookKey,
+      dir,
+    ])
+      expect(lines.join("")).not.toContain(sensitive);
+  } finally {
+    await host.server.stop(true);
+  }
+});
+
+test("startup identifies the failing boundary without logging paths or vault keys", async () => {
+  const lines: string[] = [];
+  await expect(
+    startServer(
+      {
+        ...conf,
+        dataDir: join(dir, "private-canary-directory"),
+        encryptionKey: "private-canary-key",
+      },
+      new Diagnostics("info", (s) => lines.push(s)),
+    ),
+  ).rejects.toThrow();
+  expect(lines.map((s) => JSON.parse(s))).toEqual([
+    expect.objectContaining({
+      source: "openbot-zalo",
+      level: "error",
+      event: "storage.vault",
+      reason: "configuration",
+    }),
+  ]);
+  expect(lines.join("")).not.toContain("private-canary");
+});
+
+test("Bot and OA webhook rejections log what failed but never include the signature, event, or URL", async () => {
+  const lines: string[] = [];
+  await reg.stop();
+  reg = makeReg(new Diagnostics("info", (s) => lines.push(s)));
+  await call("/admin/connections", "POST", key, account);
+  await call(`${path}/enable`, "POST");
+  await call("/admin/connections", "POST", key, {
+    provider: "zalo-oa",
+    connectionId: "private-canary-oa",
+    credentials: {
+      appId: "12",
+      oaId: "34",
+      appSecret: "private-canary-app",
+      oaSecretKey: "private-canary-oa-secret",
+    },
+  });
+  await call("/admin/connections/zalo-oa/private-canary-oa/enable", "POST");
+  for (const [p, id, header] of [
+    ["zalo-bot", "billing", "X-Bot-Api-Secret-Token"],
+    ["zalo-oa", "private-canary-oa", "X-ZEvent-Signature"],
+  ] as const) {
+    expect(
+      (
+        await call(
+          `/webhooks/${p}/${id}`,
+          "POST",
+          null,
+          { text: "private-canary-body" },
+          { [header]: "private-canary-signature" },
+        )
+      ).status,
+    ).toBe(403);
+  }
+  const rows = lines.map((l) => JSON.parse(l));
+  for (const event of ["bot.webhook", "oa.webhook"])
+    expect(rows).toContainEqual(
+      expect.objectContaining({ event, level: "warn", reason: "authentication", status: 403 }),
+    );
+  expect(lines.join("")).not.toContain("private-canary");
 });

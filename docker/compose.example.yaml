@@ -18,6 +18,11 @@ services:
     depends_on:
       - openbot
     restart: unless-stopped
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
     read_only: true
     security_opt: [no-new-privileges:true]
     cap_drop: [ALL]
@@ -35,6 +40,7 @@ services:
       MCP_ZALO_BOT_KEY: ${MCP_ZALO_BOT_KEY:?set a separate Bot Marketplace key}
       MCP_ZALO_OA_KEY: ${MCP_ZALO_OA_KEY:?set a separate OA Marketplace key}
       MCP_ZALO_PERSONAL_KEY: ${MCP_ZALO_PERSONAL_KEY:?set a separate personal Marketplace key}
+      ZALO_LOG_LEVEL: ${ZALO_LOG_LEVEL:-info}
     volumes:
       - ${DATA_HOST_DIR:?set absolute private database directory}:/var/lib/openbot-zalo
       - ${MEDIA_HOST_DIR:?set absolute private media directory}:/bridge-media

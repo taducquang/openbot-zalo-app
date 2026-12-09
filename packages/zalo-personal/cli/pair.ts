@@ -1,4 +1,5 @@
 import { writeFile } from "node:fs/promises";
+import { Diagnostics, diagnosticLevel, InputError } from "@openbot-zalo/core";
 
 // The operator supplies the actual protected URL; this helper never starts a server.
 async function main() {
@@ -21,11 +22,12 @@ async function main() {
     const res = await fetch(url, {
       method: "POST",
       redirect: "error",
+      verbose: false,
       proxy: false,
       headers: { Authorization: `Bearer ${key}` },
       signal: AbortSignal.timeout(10_000),
     });
-    if (!res.ok) throw Error();
+    if (!res.ok) throw new InputError(res.status);
     const { state, qr } = await res.json();
     if (typeof qr === "string" && qr.startsWith("data:image/png;base64,")) {
       await writeFile(output, Buffer.from(qr.slice("data:image/png;base64,".length), "base64"), {
@@ -47,7 +49,12 @@ async function main() {
   throw Error();
 }
 if (import.meta.main)
-  main().catch(() => {
+  main().catch((error) => {
+    new Diagnostics(diagnosticLevel(process.env.ZALO_LOG_LEVEL), console.error).record(
+      "client.pair",
+      "failed",
+      { provider: "zalo-personal", error },
+    );
     console.error(
       "Pairing failed. Check API_KEY, protected admin URL, runtime status and new output path.",
     );

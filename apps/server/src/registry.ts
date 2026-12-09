@@ -5,6 +5,7 @@ import {
   createUploadReader,
   type DriverContext,
   InputError,
+  noDiagnostics,
   OpenBotAutomationClient,
   type Provider,
   type ProviderRuntime,
@@ -40,7 +41,7 @@ const factories: Record<Provider, Factory> = {
 };
 const key = (c: Connection) => `${c.provider}/${c.connectionId}`;
 export class Registry {
-  private runtimes = new Map<string, ProviderRuntime>();
+  private runtimes = new Map<string, { runtime: ProviderRuntime; provider: Provider }>();
   private transitions = new Map<string, Promise<void>>();
   private closing = false;
   readonly client: OpenBotAutomationClient;
@@ -50,8 +51,9 @@ export class Registry {
     readonly store: Store,
     private vault: Vault,
     private drivers: Record<Provider, Factory> = factories,
+    readonly diagnostics = noDiagnostics,
   ) {
-    this.client = new OpenBotAutomationClient(config.automationDir);
+    this.client = new OpenBotAutomationClient(config.automationDir, diagnostics);
     this.bridge = new Bridge(
       store,
       this.client,
@@ -60,7 +62,8 @@ export class Registry {
         if (!runtime) throw Error("Connection unavailable");
         await runtime.send(chat, { text }, guard);
       },
-      createMediaStager(config.mediaDir),
+      createMediaStager(config.mediaDir, undefined, diagnostics),
+      diagnostics,
     );
   }
   connections(provider: Provider) {
@@ -70,7 +73,7 @@ export class Registry {
       .map((c) => c.connectionId);
   }
   runtime(c: Connection) {
-    return this.runtimes.get(key(c));
+    return this.runtimes.get(key(c))?.runtime;
   }
   require(c: Connection) {
     const row = this.store.registered(c);
@@ -152,14 +155,24 @@ export class Registry {
     if (this.closing || this.runtime(c)) return;
     let runtime: ProviderRuntime;
     const alive = () => !this.closing && this.runtime(c) === runtime;
+    const load = createUploadReader(this.config.mediaDir);
     const ctx: DriverContext = {
+      diagnostics: this.diagnostics,
       provider: c.provider,
       connectionId: c.connectionId,
       publicBaseUrl: this.config.publicBaseUrl,
       secret: (k) => this.vault.get(c, k),
       save: (k, v) => this.vault.put(c, k, v),
-      loadUpload: createUploadReader(this.config.mediaDir),
-      allowed: (chat) => alive() && this.store.isAllowed(c, chat),
+      loadUpload: (url) => this.diagnostics.observe("media.upload", () => load(url), c.provider),
+      allowed: (chat) => {
+        const ok = alive() && this.store.isAllowed(c, chat);
+        if (!ok)
+          this.diagnostics.record("routing.policy", "skipped", {
+            provider: c.provider,
+            reason: "policy",
+          });
+        return ok;
+      },
       claimIdentity: (id) => alive() && this.store.claimIdentity(c, id),
       receive: async (e) => {
         if (!alive()) throw new InputError(503);
@@ -168,11 +181,18 @@ export class Registry {
         await this.bridge.receive(e);
       },
     };
-    runtime = this.drivers[c.provider](ctx);
-    this.runtimes.set(key(c), runtime);
     try {
-      await runtime.start();
-    } catch {
+      runtime = this.drivers[c.provider](ctx);
+    } catch (error) {
+      this.diagnostics.record("registry.start", "failed", { provider: c.provider, error });
+      throw error;
+    }
+    this.runtimes.set(key(c), { runtime, provider: c.provider });
+    try {
+      await this.diagnostics.detached(() => runtime.start());
+      this.diagnostics.record("registry.start", "started", { provider: c.provider });
+    } catch (error) {
+      this.diagnostics.record("registry.start", "failed", { provider: c.provider, error });
       this.runtimes.delete(key(c));
       await runtime.stop();
       throw new InputError(503);
@@ -184,10 +204,7 @@ export class Registry {
         try {
           await this.launch(c);
         } catch {
-          console.warn("connection could not start", {
-            provider: c.provider,
-            connectionId: c.connectionId,
-          });
+          // launch logged the stage and provider. Restore the remaining accounts.
         }
       }
   }
@@ -203,7 +220,8 @@ export class Registry {
         this.store.setEnabled(c, false);
         const runtime = this.runtime(c);
         this.runtimes.delete(k);
-        await runtime?.stop();
+        if (runtime)
+          await this.diagnostics.observe("registry.stop", () => runtime.stop(), c.provider);
       }
     });
     this.transitions.set(k, op);
@@ -218,6 +236,10 @@ export class Registry {
     await Promise.allSettled(this.transitions.values());
     const runtimes = [...this.runtimes.values()];
     this.runtimes.clear();
-    await Promise.all(runtimes.map((r) => r.stop()));
+    await Promise.all(
+      runtimes.map(({ runtime, provider }) =>
+        this.diagnostics.observe("registry.stop", () => runtime.stop(), provider),
+      ),
+    );
   }
 }

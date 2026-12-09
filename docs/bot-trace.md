@@ -2,6 +2,8 @@
 
 Use this when a Zalo Bot Platform connection is missing from `list_connections` or an approved message gets no reply. The recorder runs **only when invoked**, on the operator's machine. It opens the existing SQLite database read-only. It makes no network requests, needs no keys, changes no settings and never sends or replays a message.
 
+For all providers and errors outside the bot delivery path, use the updated service’s [app-wide diagnostic logs](diagnostics.md).
+
 ## Record one test
 
 From the bridge's Compose project, use this [standalone file](../apps/server/src/trace-bot.ts). **This also works on the v0.1.0 image**: save and review the file on the host, then pass its local path on stdin. No rebuild, copy into the container, or restart is needed.

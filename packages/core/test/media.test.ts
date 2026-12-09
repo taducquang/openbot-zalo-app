@@ -14,6 +14,7 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { Diagnostics } from "../src/diagnostics";
 import { createMediaStager, createUploadReader } from "../src/media";
 import type { InboundMessage } from "../src/types";
 
@@ -277,4 +278,23 @@ test("SDK upload reader never accepts paths and removes the private staging file
   expect(io.request).not.toHaveBeenCalled();
   expect((await read(url)).toString()).toBe("picture bytes");
   expect(await readdir(dir)).toEqual([]);
+});
+
+test("media logging reports a policy drop, without disclosing the signed URL or chat", async () => {
+  const lines: string[] = [];
+  const stage = createMediaStager(dir, undefined, new Diagnostics("debug", (s) => lines.push(s)));
+  const result = await stage({
+    ...event,
+    media: [{ kind: "image", url: "https://private-canary.invalid/file?token=private-canary" }],
+  });
+  expect(result.attachments).toBeUndefined();
+  expect(lines.map((s) => JSON.parse(s))).toContainEqual(
+    expect.objectContaining({
+      event: "media.stage",
+      provider: "zalo-oa",
+      outcome: "skipped",
+      reason: "untrusted",
+    }),
+  );
+  expect(lines.join("")).not.toContain("private-canary");
 });

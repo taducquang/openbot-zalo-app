@@ -1,5 +1,6 @@
 import {
   type Connection,
+  type DiagnosticEvent,
   equalSecret,
   InputError,
   jsonBody,
@@ -166,46 +167,107 @@ async function admin(reg: Registry, req: Request, parts: string[]) {
       return empty(404);
   }
 }
-export function handler(reg: Registry) {
-  return async (req: Request): Promise<Response> => {
-    try {
-      const url = new URL(req.url),
-        parts = url.pathname.slice(1).split("/"),
-        [area, p, id, action] = parts;
-      if (url.search && !(area === "oauth" && action === "callback")) return empty(400); // no URL credentials
-      if (url.pathname === "/health")
-        return req.method === "GET" ? json({ ok: true }) : method("GET");
-      if (area === "admin") {
-        authenticate(req, reg.config.apiKey);
-        return await admin(reg, req, parts);
+function endpoint([area, resource, , , op]: string[]): DiagnosticEvent {
+  switch (area) {
+    case "health":
+      return "http.health";
+    case "mcp":
+      return "http.mcp";
+    case "webhooks":
+      return "http.webhook";
+    case "admin":
+      if (resource === "agents") return "admin.agents";
+      if (resource !== "connections") return "http.admin";
+      switch (op) {
+        case "enable":
+        case "disable":
+        case "credentials":
+        case "allowlist":
+        case "route":
+        case "deliveries":
+        case "held":
+        case "pair":
+          return `admin.${op}`;
+        default:
+          return "admin.connections";
       }
-      if (area === "mcp") {
-        if (parts.length !== 2 || !isProvider(p)) return empty(404);
-        authenticate(req, reg.config.mcpKeys[p]);
-        return await handleMcp(req, p, reg);
-      }
-      if (area === "webhooks" && parts.length === 3) {
-        if (req.method !== "POST") return method("POST");
-        const rt = reg.runtime(cFrom(p, id));
-        if (!rt?.webhook) return empty(404);
-        return empty((await rt.webhook(req)).status);
-      }
-      if (area === "oauth" && p === "zalo-oa" && parts.length === 4) {
-        if (action === "start") authenticate(req, reg.config.apiKey);
-        const rt = reg.runtime(cFrom(p, id));
-        if (!rt?.oauthStart || !rt.oauthCallback) return empty(404);
-        if (action === "start")
-          return ["GET", "POST"].includes(req.method)
-            ? json({ url: await rt.oauthStart() })
-            : method("GET", "POST");
-        if (action === "callback") {
-          if (req.method !== "GET") return method("GET");
-          return (await rt.oauthCallback(url)) ? json({ authorized: true }) : empty(403);
-        }
-      }
-      return empty(404);
-    } catch (err) {
-      return empty(err instanceof InputError ? err.status : 503); // never reflect SDK errors, raw URLs, keys or bodies
+    default:
+      return "http.unknown";
+  }
+}
+
+async function dispatch(reg: Registry, req: Request, url: URL, parts: string[]) {
+  const [area, p, id, action] = parts;
+  if (url.search && !(area === "oauth" && action === "callback")) return empty(400); // no URL credentials
+  if (url.pathname === "/health") return req.method === "GET" ? json({ ok: true }) : method("GET");
+  if (area === "admin") {
+    authenticate(req, reg.config.apiKey);
+    return await admin(reg, req, parts);
+  }
+  if (area === "mcp") {
+    if (parts.length !== 2 || !isProvider(p)) return empty(404);
+    authenticate(req, reg.config.mcpKeys[p]);
+    return await handleMcp(req, p, reg);
+  }
+  if (area === "webhooks" && parts.length === 3) {
+    if (req.method !== "POST") return method("POST");
+    const rt = reg.runtime(cFrom(p, id));
+    if (!rt?.webhook) return empty(404);
+    return empty((await rt.webhook(req)).status);
+  }
+  if (area === "oauth" && p === "zalo-oa" && parts.length === 4) {
+    if (action === "start") authenticate(req, reg.config.apiKey);
+    const rt = reg.runtime(cFrom(p, id));
+    if (!rt?.oauthStart || !rt.oauthCallback) return empty(404);
+    if (action === "start")
+      return ["GET", "POST"].includes(req.method)
+        ? json({ url: await rt.oauthStart() })
+        : method("GET", "POST");
+    if (action === "callback") {
+      if (req.method !== "GET") return method("GET");
+      return (await rt.oauthCallback(url)) ? json({ authorized: true }) : empty(403);
     }
-  };
+  }
+  return empty(404);
+}
+
+export function handler(reg: Registry) {
+  return (req: Request): Promise<Response> =>
+    reg.diagnostics.request(async () => {
+      const start = performance.now();
+      let event: DiagnosticEvent = "http.unknown",
+        provider: Provider | undefined;
+      try {
+        const url = new URL(req.url),
+          parts = url.pathname.slice(1).split("/");
+        event = endpoint(parts);
+        if (parts[0] === "oauth" && parts[1] === "zalo-oa") {
+          if (parts[3] === "start") event = "http.oauth-start";
+          if (parts[3] === "callback") event = "http.oauth-callback";
+        }
+        if (parts[0] === "admin" && parts[1] === "connections" && parts.length === 4)
+          event = "admin.status";
+        const p = parts[0] === "admin" ? parts[2] : parts[1];
+        if (isProvider(p)) provider = p;
+        const res = await dispatch(reg, req, url, parts);
+        if (event !== "http.health" || !res.ok)
+          reg.diagnostics.record(event, res.status >= 500 ? "failed" : res.ok ? "ok" : "rejected", {
+            provider,
+            status: res.status,
+            method: req.method,
+            elapsed: performance.now() - start,
+          });
+        return res;
+      } catch (error) {
+        const status = error instanceof InputError ? error.status : 503;
+        reg.diagnostics.record(event, status >= 500 ? "failed" : "rejected", {
+          provider,
+          status,
+          method: req.method,
+          elapsed: performance.now() - start,
+          error,
+        });
+        return empty(status); // Never reflect SDK errors, raw URLs, keys or bodies.
+      }
+    });
 }

@@ -1,6 +1,11 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import type { DriverContext, Http, InboundMessage } from "@openbot-zalo/core";
+import {
+  Diagnostics,
+  type DriverContext,
+  type Http,
+  type InboundMessage,
+} from "@openbot-zalo/core";
 import { createRuntime } from "../src";
 
 const config = { appId: "123", oaId: "456", appSecret: "test-app", oaSecretKey: "test-oa" };
@@ -212,4 +217,33 @@ test("OA files use upload tokens and never local paths; recheck permissions afte
   code = -211;
   await expect(f.rt.send(chat, { text: "test" })).rejects.toThrow("quota");
   await f.rt.stop();
+});
+
+test("an uncertain background refresh is visible without logging or replaying single-use credentials", async () => {
+  const lines: string[] = [];
+  let calls = 0;
+  const f = fixture(async () => {
+    calls++;
+    throw new Error("private-canary raw exchange failure");
+  });
+  f.ctx.diagnostics = new Diagnostics("info", (line) => lines.push(line));
+  f.data.set("oauthPair", expired);
+  try {
+    await f.rt.start();
+    for (let i = 0; i < 100 && !lines.length; i++) await Bun.sleep(3);
+    expect(lines.map((s) => JSON.parse(s))).toContainEqual(
+      expect.objectContaining({
+        event: "oa.refresh",
+        level: "error",
+        outcome: "unconfirmed",
+        provider: "zalo-oa",
+      }),
+    );
+    expect(calls).toBe(1);
+    expect(f.rt.status().state).toBe("setup_required");
+    for (const key of ["private-canary", "old-access", "only-once", config.oaSecretKey])
+      expect(lines.join("")).not.toContain(key);
+  } finally {
+    await f.rt.stop();
+  }
 });

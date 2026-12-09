@@ -4,6 +4,7 @@ import {
   equalSecret,
   fetchJson,
   type Http,
+  noDiagnostics,
   ProviderError,
 } from "@openbot-zalo/core";
 import { z } from "zod";
@@ -55,11 +56,16 @@ export class OAuth {
     clearTimeout(this.timer);
     if (!this.active) return;
     this.timer = setTimeout(
-      () => {
-        void this.access().catch(() => {
-          /* Missing pair = setup_required; never replay a spent token. */
-        });
-      },
+      () =>
+        (this.ctx.diagnostics ?? noDiagnostics).detached(() => {
+          void this.access().catch((error) => {
+            this.ctx.diagnostics?.record("oa.refresh", "degraded", {
+              provider: this.ctx.provider,
+              error,
+            });
+            // Missing pair = setup_required; never replay a spent token.
+          });
+        }),
       Math.max(1, Math.min(2_000_000_000, pair.expires - Date.now() - margin)),
     );
     this.timer.unref();
@@ -68,6 +74,11 @@ export class OAuth {
     this.active = true;
     const p = this.read();
     if (p) this.schedule(p);
+    else
+      this.ctx.diagnostics?.record("oa.exchange", "degraded", {
+        provider: this.ctx.provider,
+        reason: "setup-required",
+      });
   }
   async stop() {
     this.active = false;
@@ -127,7 +138,17 @@ export class OAuth {
       .then((pair) => {
         this.ctx.save("oauthPair", JSON.stringify(pair));
         this.schedule(pair);
+        this.ctx.diagnostics?.record(verify ? "oa.exchange" : "oa.refresh", "ok", {
+          provider: this.ctx.provider,
+        });
         return pair;
+      })
+      .catch((error) => {
+        this.ctx.diagnostics?.record(verify ? "oa.exchange" : "oa.refresh", "unconfirmed", {
+          provider: this.ctx.provider,
+          error,
+        });
+        throw error;
       })
       .finally(() => {
         this.operation = undefined;

@@ -9,6 +9,8 @@ bun run admin register < /private/new-connection.json
 bun run admin status zalo-bot support
 ```
 
+For service-wide failures, start with the [app-wide diagnostic logs](diagnostics.md). They include infrastructure and background errors even when no bot message is in flight.
+
 ### Bot Platform
 
 For an empty connection list or a missing reply, record a short [local bot trace](bot-trace.md). It works on v0.1.0 and does not require sharing identifiers, credentials, or operator access.

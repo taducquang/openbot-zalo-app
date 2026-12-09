@@ -15,6 +15,8 @@ Three **separate** Marketplace custom apps share one Bun + TypeScript service. M
 - **Failure alerts:** A failed or timed-out default-branch check or release opens a [tracking issue](https://github.com/taducquang/openbot-zalo-app/issues). There is at most one open bot alert per workflow; close it after resolving the problem. PR-only failures stay on the PR. To receive notifications, enable **Watch → Custom → Issues** on GitHub.
 - These are repository checks, **not production monitoring**. The container's `/health` probe checks process liveness, not Zalo or OpenBot availability.
 
+For live errors, see [app-wide diagnostic logs](docs/diagnostics.md): all three providers, HTTP/MCP, routing, Local Scripts, storage and delivery. Updated services record warnings and errors by default.
+
 ## Releases
 
 [GitHub Releases](https://github.com/taducquang/openbot-zalo-app/releases) provides ready-to-load Linux Docker images for **amd64** and **arm64**. In an empty directory, select your platform and verify the archive before loading it:

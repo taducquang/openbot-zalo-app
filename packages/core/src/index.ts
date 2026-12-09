@@ -1,5 +1,6 @@
 export * from "./automation";
 export * from "./bridge";
+export * from "./diagnostics";
 export * from "./errors";
 export * from "./media";
 export * from "./provider-http";

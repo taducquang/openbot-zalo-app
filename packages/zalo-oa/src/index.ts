@@ -57,6 +57,10 @@ export function createRuntime(ctx: DriverContext, http: Http = fetch) {
   });
   const auth = new OAuth(ctx, config, http);
   let active = false;
+  function reject(status: number, reason: "input" | "authentication" | "stale" | "identity") {
+    ctx.diagnostics?.record("oa.webhook", "rejected", { provider: ctx.provider, status, reason });
+    return new Response(null, { status });
+  }
   return {
     async start() {
       auth.start();
@@ -75,11 +79,11 @@ export function createRuntime(ctx: DriverContext, http: Http = fetch) {
       if (!active) return new Response(null, { status: 404 });
       if (req.method !== "POST") return new Response(null, { status: 405 });
       const signature = req.headers.get("X-ZEvent-Signature") ?? "";
-      if (!/^mac=[a-f0-9]{64}$/.test(signature)) return new Response(null, { status: 403 });
+      if (!/^mac=[a-f0-9]{64}$/.test(signature)) return reject(403, "authentication");
       try {
         const { raw, data } = await jsonBody(req);
         const h = header.safeParse(data);
-        if (!h.success) return new Response(null, { status: 400 });
+        if (!h.success) return reject(400, "input");
         const { app_id, timestamp, event_name } = h.data;
         const digest = createHash("sha256")
           .update(config.appId)
@@ -87,17 +91,20 @@ export function createRuntime(ctx: DriverContext, http: Http = fetch) {
           .update(String(timestamp))
           .update(config.oaSecretKey)
           .digest("hex");
-        if (
-          !equalSecret(`mac=${digest}`, signature) ||
-          !fresh(Number(timestamp)) ||
-          app_id !== config.appId
-        )
-          return new Response(null, { status: 403 });
-        if (!events.has(event_name)) return new Response(null, { status: 200 }); // includes OA's own sends
+        if (!equalSecret(`mac=${digest}`, signature)) return reject(403, "authentication");
+        if (!fresh(Number(timestamp))) return reject(403, "stale");
+        if (app_id !== config.appId) return reject(403, "identity");
+        if (!events.has(event_name)) {
+          ctx.diagnostics?.record("oa.webhook", "skipped", {
+            provider: ctx.provider,
+            reason: "ignored-event",
+          });
+          return new Response(null, { status: 200 }); // includes OA's own sends
+        }
         const parsed = incoming.safeParse(data);
-        if (!parsed.success) return new Response(null, { status: 400 });
+        if (!parsed.success) return reject(400, "input");
         const { recipient, sender, message } = parsed.data;
-        if (recipient.id !== config.oaId) return new Response(null, { status: 403 });
+        if (recipient.id !== config.oaId) return reject(403, "identity");
         const chat = { kind: "dm", id: sender.id } as const;
         if (sender.id === config.oaId || !ctx.allowed(chat))
           return new Response(null, { status: 200 });
@@ -129,7 +136,13 @@ export function createRuntime(ctx: DriverContext, http: Http = fetch) {
         }
         return new Response(null, { status: 200 });
       } catch (err) {
-        return new Response(null, { status: err instanceof InputError ? err.status : 503 });
+        const status = err instanceof InputError ? err.status : 503;
+        ctx.diagnostics?.record("oa.webhook", status >= 500 ? "failed" : "rejected", {
+          provider: ctx.provider,
+          status,
+          error: err,
+        });
+        return new Response(null, { status });
       }
     },
     async send(chat, body, stillAuthorized = () => true) {

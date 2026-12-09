@@ -1,11 +1,13 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { OpenBotAutomationClient } from "./automation";
+import { noDiagnostics } from "./diagnostics";
 import { BridgeError } from "./errors";
 import { clientMessageId, envelopeFor } from "./router";
 import { type Store, scope } from "./store";
-import type { Chat, Connection, InboundMessage } from "./types";
+import type { Chat, Connection, InboundMessage, Provider } from "./types";
 
 type Job = {
+  provider: Provider;
   key: string;
   event: string;
   agent: string;
@@ -149,20 +151,33 @@ export class Bridge {
       stillAuthorized?: () => boolean,
     ) => Promise<void>,
     private stage?: (event: InboundMessage) => Promise<InboundMessage>,
+    private diagnostics = noDiagnostics,
   ) {}
   private running?: Promise<void>;
   private get db() {
     return this.store.db;
   }
   async receive(e: InboundMessage): Promise<void> {
-    if (
-      !e.authorId ||
-      !e.chat.id ||
-      !e.platformMessageId ||
-      !this.store.allowed(e) ||
-      this.store.seen(e)
-    )
+    if (!e.authorId || !e.chat.id || !e.platformMessageId) return;
+    const key = clientMessageId(e);
+    this.diagnostics.job(e.provider, key, () => {
+      try {
+        this.persist(e, key);
+      } catch (error) {
+        this.diagnostics.record("bridge.intake", "failed", { error });
+        throw error;
+      }
+    });
+  }
+  private persist(e: InboundMessage, key: string) {
+    if (!this.store.allowed(e)) {
+      this.diagnostics.record("routing.policy", "skipped", { reason: "policy" });
       return;
+    }
+    if (this.store.seen(e)) {
+      this.diagnostics.record("bridge.intake", "duplicate");
+      return;
+    }
     const r = this.store.route(e, e.chat),
       cmd = command(e.text);
     const event = { ...e };
@@ -190,13 +205,13 @@ export class Bridge {
           )
           .get(...owner, cmd.handle)?.key ?? null;
     }
-    this.db.transaction(() => {
+    const inserted = this.db.transaction(() => {
       const added = this.db
         .query(
           `INSERT OR IGNORE INTO bridge_jobs(key,provider,connection,scope,author,agent,mode,event,command,target,phase,outcome) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
         )
         .run(
-          clientMessageId(e),
+          key,
           ...owner,
           r?.mode ?? "",
           r ? JSON.stringify(event) : null,
@@ -209,7 +224,11 @@ export class Bridge {
       // Resolve once, and mutate only for a *new* inbox key. A repeated stop cannot mute a later turn.
       if (added && target && !cmd?.handle && (cmd?.verb === "stop" || cmd?.verb === "cancel"))
         this.db.query("UPDATE bridge_jobs SET muted=1 WHERE key=?").run(target);
+      return added;
     })();
+    if (!inserted) this.diagnostics.record("bridge.intake", "duplicate");
+    else if (!r) this.diagnostics.record("bridge.intake", "degraded", { reason: "unbound" });
+    else this.diagnostics.record("bridge.intake", "queued");
   }
   tick(): Promise<void> {
     if (!this.running)
@@ -239,9 +258,10 @@ export class Bridge {
         .run(outcome, j.key, j.phase);
       this.db.query("DELETE FROM bridge_interactions WHERE job=?").run(j.key);
     })();
+    this.diagnostics.record("bridge.finish", "held", { reason: outcome });
   }
   private finish(j: Job, outcome: string) {
-    return this.db.transaction(() => {
+    const changed = this.db.transaction(() => {
       const changed = this.db
         .query(
           "UPDATE bridge_jobs SET phase='done',outcome=?,event=NULL,body=NULL WHERE key=? AND phase=?",
@@ -250,12 +270,36 @@ export class Bridge {
       if (changed) this.db.query("DELETE FROM bridge_interactions WHERE job=?").run(j.key);
       return !!changed;
     })();
+    if (changed) {
+      if (outcome.startsWith("http-"))
+        this.diagnostics.record("bridge.finish", "rejected", {
+          status: Number(outcome.slice(5)),
+          reason: "automation",
+        });
+      else
+        this.diagnostics.record(
+          "bridge.finish",
+          outcome === "oversize" ? "rejected" : outcome === "denied" ? "skipped" : "ok",
+          {
+            reason: outcome,
+          },
+        );
+    }
+    return changed;
   }
   private async emit(j: Job, text: string) {
-    if (!this.authorized(j)) return;
+    if (!this.authorized(j)) {
+      this.diagnostics.record("provider.send", "skipped", { reason: "policy" });
+      return;
+    }
     const e = eventOf(j);
-    await this.send({ provider: e.provider, connectionId: e.connectionId }, e.chat, text, () =>
-      this.authorized(j),
+    await this.diagnostics.observe(
+      "provider.send",
+      () =>
+        this.send({ provider: e.provider, connectionId: e.connectionId }, e.chat, text, () =>
+          this.authorized(j),
+        ),
+      e.provider,
     );
   }
   private async work() {
@@ -270,31 +314,38 @@ export class Bridge {
           `SELECT * FROM bridge_jobs j WHERE ${selector} AND due<=? ORDER BY visited,rowid LIMIT ?`,
         )
         .all(Date.now(), BATCH);
-      for (const j of jobs) {
-        this.db.query("UPDATE bridge_jobs SET visited=? WHERE key=?").run(Date.now(), j.key);
-        try {
-          if (j.phase === "poll") await this.poll(j);
-          else if (j.phase === "submit") await this.submit(j);
-          else if (!this.authorized(j)) this.finish(j, "denied");
-          else if (command(eventOf(j).text)) await this.control(j);
-          else await this.prepare(j);
-        } catch (error) {
-          // Only safe reads, staging and the idempotent enqueue are replayed. A command or
-          // provider send is claimed before its side effect, even if the process then dies.
-          const status = error instanceof BridgeError ? error.status : undefined;
-          this.db
-            .query(
-              `UPDATE bridge_jobs SET due=?,attempts=attempts+1,outcome=? WHERE key=? AND phase!='done'`,
-            )
-            .run(
-              Date.now() +
-                (status === 429 ? 3600000 : Math.min(60000, 1000 * 2 ** Math.min(j.attempts, 6))),
-              status ? `http-${status}` : "unavailable",
-              j.key,
-            );
-          console.warn("bridge job unavailable", { phase: j.phase, status: status ?? "unknown" });
-        }
-      }
+      for (const j of jobs) await this.diagnostics.job(j.provider, j.key, () => this.processJob(j));
+    }
+  }
+  private async processJob(j: Job) {
+    this.db.query("UPDATE bridge_jobs SET visited=? WHERE key=?").run(Date.now(), j.key);
+    try {
+      if (j.phase === "poll") await this.poll(j);
+      else if (j.phase === "submit") await this.submit(j);
+      else if (!this.authorized(j)) this.finish(j, "denied");
+      else if (command(eventOf(j).text)) await this.control(j);
+      else await this.prepare(j);
+    } catch (error) {
+      // Only safe reads, staging and the idempotent enqueue are replayed. A command or
+      // provider send is claimed before its side effect, even if the process then dies.
+      const status = error instanceof BridgeError ? error.status : undefined;
+      const retry = this.db
+        .query<{ phase: string }, [number, string, string]>(
+          `UPDATE bridge_jobs SET due=?,attempts=attempts+1,outcome=? WHERE key=? AND phase!='done' RETURNING phase`,
+        )
+        .get(
+          Date.now() +
+            (status === 429 ? 3600000 : Math.min(60000, 1000 * 2 ** Math.min(j.attempts, 6))),
+          status ? `http-${status}` : "unavailable",
+          j.key,
+        );
+      // prepare() can advance to submit before a failing first enqueue. Report the persisted phase.
+      const phase = retry?.phase ?? j.phase;
+      this.diagnostics.record(
+        phase === "poll" ? "bridge.poll" : phase === "submit" ? "bridge.submit" : "bridge.prepare",
+        retry ? "retrying" : "failed",
+        { error },
+      );
     }
   }
   private async prepare(j: Job) {
@@ -321,7 +372,10 @@ export class Bridge {
         `UPDATE bridge_jobs SET phase='submit',body=?,started=?,attempts=0 WHERE key=? AND phase='waiting' AND muted=0 AND NOT EXISTS(SELECT 1 FROM bridge_jobs WHERE agent=? AND phase IN ${active})`,
       )
       .run(body, started, j.key, j.agent).changes;
-    if (got) await this.submit({ ...j, phase: "submit", body, started, attempts: 0 }, true);
+    if (got) {
+      this.diagnostics.record("bridge.prepare", "ok");
+      await this.submit({ ...j, phase: "submit", body, started, attempts: 0 }, true);
+    }
   }
   private async submit(j: Job, first = false) {
     if (!this.authorized(j) || Date.now() - j.started >= RETRY_WINDOW) {
@@ -391,6 +445,10 @@ export class Bridge {
     if (["failed", "interrupted", "cancelled", "completed"].includes(d.status)) {
       const ok = this.authorized(j),
         text = d.status === "completed" ? d.turnId && d.answer : `OpenBot delivery ${d.status}.`;
+      if (d.status !== "completed")
+        this.diagnostics.record("bridge.poll", "failed", { reason: d.status });
+      else if (ok && !text)
+        this.diagnostics.record("bridge.poll", "degraded", { reason: "no-answer" });
       if (this.finish(j, ok && text ? "outbound-claimed" : d.status) && ok && text) {
         await this.emit(j, text);
         this.db.query("UPDATE bridge_jobs SET outcome='sent' WHERE key=?").run(j.key);

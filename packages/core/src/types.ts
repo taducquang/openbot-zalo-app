@@ -1,3 +1,4 @@
+import type { Diagnostics } from "./diagnostics";
 export type Provider = "zalo-bot" | "zalo-oa" | "zalo-personal";
 export interface Connection {
   provider: Provider;
@@ -56,6 +57,7 @@ export interface OutboundBody {
   media?: Media | { kind: "oa-file"; token: string };
 }
 export interface DriverContext extends Connection {
+  diagnostics?: Diagnostics;
   secret(name: string): string | null;
   save(name: string, value: string): void;
   receive(event: InboundMessage): Promise<void>;

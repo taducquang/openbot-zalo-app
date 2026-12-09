@@ -1,4 +1,5 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { noDiagnostics } from "./diagnostics";
 import { BridgeError } from "./errors";
 import type { Store } from "./store";
 import type { Connection, Provider } from "./types";
@@ -8,6 +9,7 @@ export class Vault {
   constructor(
     private store: Store,
     keyHex: string | undefined,
+    private readonly diagnostics = noDiagnostics,
   ) {
     if (!keyHex || !/^[a-f0-9]{64}$/i.test(keyHex))
       throw new BridgeError("configuration", "ENCRYPTION_KEY must encode 32 bytes as hex");
@@ -21,6 +23,14 @@ export class Vault {
     if (existing) this.get(existing, existing.name);
   }
   put(c: Connection, name: string, value: string) {
+    try {
+      this.write(c, name, value);
+    } catch (error) {
+      this.diagnostics.record("storage.secret-write", "failed", { provider: c.provider, error });
+      throw error;
+    }
+  }
+  private write(c: Connection, name: string, value: string) {
     const id = [c.provider, c.connectionId, name] as const;
     const nonce = randomBytes(12),
       cipher = createCipheriv("aes-256-gcm", this.#key, nonce);
@@ -31,6 +41,14 @@ export class Vault {
       .run(...id, Buffer.concat([nonce, cipher.getAuthTag(), encrypted]));
   }
   get(c: Connection, name: string) {
+    try {
+      return this.read(c, name);
+    } catch (error) {
+      this.diagnostics.record("storage.secret-read", "failed", { provider: c.provider, error });
+      throw error;
+    }
+  }
+  private read(c: Connection, name: string) {
     const id = [c.provider, c.connectionId, name] as const;
     const row = this.store.db
       .query<{ sealed: Uint8Array }, [string, string, string]>(

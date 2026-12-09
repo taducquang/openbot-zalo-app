@@ -4,16 +4,19 @@ import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type {
   Chat,
   Connection,
+  DiagnosticEvent,
+  Diagnostics,
   OutboundBody,
   Provider,
   ProviderRuntime,
   Store,
 } from "@openbot-zalo/core";
-import { isTrustedMediaUrl, ProviderError } from "@openbot-zalo/core";
+import { isTrustedMediaUrl, noDiagnostics, ProviderError } from "@openbot-zalo/core";
 import { z } from "zod";
 import { version } from "../../../package.json";
 
 export interface McpServices {
+  diagnostics?: Diagnostics;
   connections(provider: Provider): string[];
   runtime(c: Connection): ProviderRuntime | undefined;
   store: Store;
@@ -58,36 +61,51 @@ const publicStates = new Set([
   "polling",
   "webhook",
 ]);
-class ToolFailure extends Error {}
-async function result(
-  action: () => unknown,
-  fallback = "Operation unavailable. Check the connection configuration.",
-): Promise<CallToolResult> {
-  try {
-    return { content: [{ type: "text", text: JSON.stringify(await action()) }] };
-  } catch (error) {
-    return {
-      isError: true,
-      content: [
-        {
-          type: "text",
-          text:
-            error instanceof ToolFailure
-              ? error.message
-              : error instanceof ProviderError && error.reason === "quota"
-                ? "Provider quota reached. Check account limits before retrying."
-                : error instanceof ProviderError && error.reason === "recipient"
-                  ? "Recipient not eligible. Check the OA messaging window."
-                  : error instanceof ProviderError && error.reason === "credentials"
-                    ? "Connection needs operator authorization."
-                    : fallback,
-        },
-      ],
-    };
+class ToolFailure extends Error {
+  constructor(
+    message: string,
+    readonly reason: "not-allowed" | "unavailable" = "not-allowed",
+  ) {
+    super(message);
   }
 }
 
 function makeServer(provider: Provider, services: McpServices) {
+  const diagnostics = services.diagnostics ?? noDiagnostics;
+  async function result(
+    event: DiagnosticEvent,
+    action: () => unknown,
+    fallback = "Operation unavailable. Check the connection configuration.",
+  ): Promise<CallToolResult> {
+    try {
+      const text = JSON.stringify(await action());
+      diagnostics.record(event, "ok", { provider });
+      return { content: [{ type: "text", text }] };
+    } catch (error) {
+      if (error instanceof ToolFailure)
+        diagnostics.record(event, "rejected", { provider, reason: error.reason });
+      else diagnostics.record(event, "failed", { provider, error });
+      return {
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text:
+              error instanceof ToolFailure
+                ? error.message
+                : error instanceof ProviderError && error.reason === "quota"
+                  ? "Provider quota reached. Check account limits before retrying."
+                  : error instanceof ProviderError && error.reason === "recipient"
+                    ? "Recipient not eligible. Check the OA messaging window."
+                    : error instanceof ProviderError && error.reason === "credentials"
+                      ? "Connection needs operator authorization."
+                      : fallback,
+          },
+        ],
+      };
+    }
+  }
+
   const server = new McpServer({ name: provider, version });
   function connection(connectionId: string): Connection {
     if (!services.connections(provider).includes(connectionId))
@@ -100,19 +118,26 @@ function makeServer(provider: Provider, services: McpServices) {
       throw new ToolFailure("Chat not allowlisted for this connection.");
     return c;
   }
-  function send(connectionId: string, chat: Chat, body: OutboundBody) {
-    return result(async () => {
-      const runtime = services.runtime(allowed(connectionId, chat));
-      if (!runtime)
-        throw new ToolFailure("Connection unavailable. Ask the operator to check setup.");
-      await runtime.send(chat, body);
-      return { sent: true };
-    }, "Send not confirmed. Check connection status, provider limits and recipient eligibility before retrying.");
+  function send(event: DiagnosticEvent, connectionId: string, chat: Chat, body: OutboundBody) {
+    return result(
+      event,
+      async () => {
+        const runtime = services.runtime(allowed(connectionId, chat));
+        if (!runtime)
+          throw new ToolFailure(
+            "Connection unavailable. Ask the operator to check setup.",
+            "unavailable",
+          );
+        await diagnostics.observe("provider.send", () => runtime.send(chat, body), provider);
+        return { sent: true };
+      },
+      "Send not confirmed. Check connection status, provider limits and recipient eligibility before retrying.",
+    );
   }
   server.registerTool(
     "list_connections",
     { description: `List registered ${provider} connection IDs.`, inputSchema: z.strictObject({}) },
-    () => result(() => services.connections(provider)),
+    () => result("mcp.list_connections", () => services.connections(provider)),
   );
   server.registerTool(
     "connection_status",
@@ -121,7 +146,7 @@ function makeServer(provider: Provider, services: McpServices) {
       inputSchema: account,
     },
     ({ connectionId }) =>
-      result(() => {
+      result("mcp.connection_status", () => {
         const state = services.runtime(connection(connectionId))?.status().state;
         return { state: !state ? "unavailable" : publicStates.has(state) ? state : "unknown" };
       }),
@@ -137,7 +162,7 @@ function makeServer(provider: Provider, services: McpServices) {
         inputSchema: account,
       },
       ({ connectionId }) =>
-        result(() => {
+        result(`mcp.${name}`, () => {
           const chats = services.store.listAllowed(connection(connectionId));
           return name === "list_groups" ? chats.filter((chat) => chat.kind === "group") : chats;
         }),
@@ -151,7 +176,7 @@ function makeServer(provider: Provider, services: McpServices) {
       inputSchema: destination,
     },
     ({ connectionId, chat }) =>
-      result(() => services.store.history(allowed(connectionId, chat), chat)),
+      result("mcp.read_history", () => services.store.history(allowed(connectionId, chat), chat)),
   );
   server.registerTool(
     "send_text",
@@ -159,7 +184,7 @@ function makeServer(provider: Provider, services: McpServices) {
       description: "Send text to the selected allowlisted chat.",
       inputSchema: destination.extend({ text }),
     },
-    ({ connectionId, chat, text }) => send(connectionId, chat, { text }),
+    ({ connectionId, chat, text }) => send("mcp.send_text", connectionId, chat, { text }),
   );
   for (const kind of ["image", "file"] as const) {
     if (provider === "zalo-oa" && kind === "file") continue;
@@ -170,7 +195,7 @@ function makeServer(provider: Provider, services: McpServices) {
         inputSchema: destination.extend({ url: mediaUrl, caption: text.optional() }),
       },
       ({ connectionId, chat, url, caption }) =>
-        send(connectionId, chat, { text: caption ?? "", media: { kind, url } }),
+        send(`mcp.send_${kind}`, connectionId, chat, { text: caption ?? "", media: { kind, url } }),
     );
   }
   if (provider === "zalo-oa")
@@ -188,7 +213,10 @@ function makeServer(provider: Provider, services: McpServices) {
         }),
       },
       ({ connectionId, chat, fileToken }) =>
-        send(connectionId, chat, { text: "", media: { kind: "oa-file", token: fileToken } }),
+        send("mcp.send_file", connectionId, chat, {
+          text: "",
+          media: { kind: "oa-file", token: fileToken },
+        }),
     );
   return server;
 }
@@ -198,6 +226,31 @@ function rpcError(status: number, message: string, headers: Record<string, strin
     { jsonrpc: "2.0", id: null, error: { code: status === 500 ? -32603 : -32000, message } },
     { status, headers: { "Cache-Control": "no-store", ...headers } },
   );
+}
+
+// MCP can return JSON-RPC errors and schema-rejected tool calls with HTTP 200.
+// Inspect only the protocol discriminants before encoding; never parse or copy response bodies.
+class DiagnosticTransport extends WebStandardStreamableHTTPServerTransport {
+  constructor(
+    private readonly diagnostics: Diagnostics,
+    private readonly provider: Provider,
+  ) {
+    super({ enableJsonResponse: true, maxRequestBodySize: 256 * 1024 });
+  }
+  override send(...args: Parameters<WebStandardStreamableHTTPServerTransport["send"]>) {
+    const [message] = args;
+    if ("error" in message)
+      this.diagnostics.record("mcp.rpc", "rejected", {
+        provider: this.provider,
+        reason: "protocol",
+      });
+    else if ("result" in message && message.result.isError === true)
+      this.diagnostics.record("mcp.rpc", "rejected", {
+        provider: this.provider,
+        reason: "tool-error",
+      });
+    return super.send(...args);
+  }
 }
 
 /** The router must authenticate the caller and select provider from its matched URL before dispatch. */
@@ -212,10 +265,7 @@ export async function handleMcp(
     return rpcError(405, "Use POST for stateless MCP requests.", { Allow: "POST" });
   const server = makeServer(provider, services);
   // No session ID generator or persistent notification stream; no state survives the response.
-  const transport = new WebStandardStreamableHTTPServerTransport({
-    enableJsonResponse: true,
-    maxRequestBodySize: 256 * 1024,
-  });
+  const transport = new DiagnosticTransport(services.diagnostics ?? noDiagnostics, provider);
   try {
     await server.connect(transport);
     const res = await transport.handleRequest(req);

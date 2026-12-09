@@ -3,6 +3,7 @@ import { Resolver } from "node:dns/promises";
 import { lstat, mkdir, open, opendir, readFile, realpath, unlink } from "node:fs/promises";
 import { isIPv4 } from "node:net";
 import { join, resolve } from "node:path";
+import { noDiagnostics } from "./diagnostics";
 import type { InboundMessage } from "./types";
 
 const MiB = 1024 * 1024;
@@ -192,6 +193,7 @@ async function download(dir: string, url: URL, limit: number, deadline: AbortSig
 export function createMediaStager(
   dir: string,
   io: MediaIO = network,
+  diagnostics = noDiagnostics,
 ): (e: InboundMessage) => Promise<InboundMessage> {
   const root = resolve(dir);
   return async (e) => {
@@ -210,7 +212,12 @@ export function createMediaStager(
       ...(e.mentioned !== undefined && { mentioned: e.mentioned }),
       ...(e.replyToBot !== undefined && { replyToBot: e.replyToBot }),
     };
-    if (e.selfAuthored || !Array.isArray(media) || !media.length || busy.has(root)) return message;
+    if (e.selfAuthored || !Array.isArray(media) || !media.length) return message;
+    const fields = { provider: e.provider };
+    if (busy.has(root)) {
+      diagnostics.record("media.stage", "degraded", { ...fields, reason: "busy" });
+      return message;
+    }
     busy.add(root);
     const paths: string[] = [];
     try {
@@ -220,13 +227,22 @@ export function createMediaStager(
         try {
           if (item?.kind !== "image" && item?.kind !== "file") continue;
           const url = trustedURL(item.url);
-          if (!url) continue;
+          if (!url) {
+            diagnostics.record("media.stage", "skipped", { ...fields, reason: "untrusted" });
+            continue;
+          }
           const limit = await capacity(root, signal);
-          if (limit <= 0) break;
+          if (limit <= 0) {
+            diagnostics.record("media.stage", "degraded", { ...fields, reason: "capacity" });
+            break;
+          }
           const path = await download(root, url, limit, signal, io);
-          if (path) paths.push(path);
-        } catch {
-          // Best effort. Never log a transport error: it may include signed URLs.
+          if (path) {
+            paths.push(path);
+            diagnostics.record("media.stage", "ok", fields);
+          } else diagnostics.record("media.stage", "degraded", { ...fields, reason: "download" });
+        } catch (error) {
+          diagnostics.record("media.stage", "degraded", { ...fields, error });
         }
       }
     } finally {

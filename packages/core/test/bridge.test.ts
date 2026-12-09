@@ -6,6 +6,7 @@ import {
   BridgeError,
   type Chat,
   type Connection,
+  Diagnostics,
   type InboundMessage,
   OpenBotAutomationClient,
   Store,
@@ -445,4 +446,25 @@ test("a missing receipt holds the agent slot across restart; a later chat never 
   expect(
     store.db.query("SELECT outcome,event,muted FROM bridge_jobs WHERE phase='held'").get(),
   ).toEqual({ outcome: "delivery-gone", event: null, muted: 1 });
+});
+
+test("ambiguous enqueue is logged as held without printing the receipt or retrying", async () => {
+  const lines: string[] = [];
+  bridge = new Bridge(store, host, send, undefined, new Diagnostics("info", (s) => lines.push(s)));
+  allow(alice);
+  host.enqueue.mockRejectedValueOnce(new BridgeError("protocol", "private-canary receipt"));
+  await bridge.receive(changed(alice, { text: "private-canary inbound" }));
+  await bridge.tick();
+  await bridge.tick();
+  expect(host.enqueue).toHaveBeenCalledTimes(1);
+  expect(lines.map((s) => JSON.parse(s))).toContainEqual(
+    expect.objectContaining({
+      level: "error",
+      event: "bridge.finish",
+      outcome: "held",
+      reason: "ambiguous-receipt",
+      provider: "zalo-bot",
+    }),
+  );
+  expect(lines.join("")).not.toContain("private-canary");
 });

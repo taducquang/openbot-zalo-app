@@ -1,10 +1,11 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import type { Provider } from "@openbot-zalo/core";
+import { type DiagnosticLevel, diagnosticLevel, type Provider } from "@openbot-zalo/core";
 
 export const providers = ["zalo-bot", "zalo-oa", "zalo-personal"] as const;
 export const connectionPattern = /^[a-zA-Z0-9_-]{1,64}$/;
 export interface Config {
+  logLevel?: DiagnosticLevel;
   host: string;
   port: number;
   dataDir: string;
@@ -52,6 +53,7 @@ export function configFrom(env: Record<string, string | undefined>): Config {
       "PUBLIC_BASE_URL must be an HTTPS origin (HTTP loopback allowed for local development)",
     );
   return {
+    logLevel: diagnosticLevel(env.ZALO_LOG_LEVEL),
     host,
     port,
     dataDir,

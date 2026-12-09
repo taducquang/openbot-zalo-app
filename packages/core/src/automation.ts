@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
+import { noDiagnostics } from "./diagnostics";
 import { BridgeError } from "./errors";
 
 const id = z.string().min(1);
@@ -37,7 +38,10 @@ function segment(value: string) {
 }
 const agentPath = (agent: string) => `/v1/agents/${segment(agent)}`;
 export class OpenBotAutomationClient {
-  constructor(readonly dir = process.env.OPENBOT_AUTOMATION_DIR) {}
+  constructor(
+    readonly dir = process.env.OPENBOT_AUTOMATION_DIR,
+    private diagnostics = noDiagnostics,
+  ) {}
   private async request<T>(
     schema: z.ZodType<T>,
     path: string,
@@ -55,6 +59,7 @@ export class OpenBotAutomationClient {
       const read = (file: string) => readFile(join(dir, file), "utf8").then((s) => s.trim());
       [url, token] = await Promise.all([read("url"), read("token")]);
     } catch {
+      this.diagnostics.record("automation.discovery", "failed", { reason: "unavailable" });
       throw new BridgeError("automation", "Local Scripts discovery files unavailable");
     }
     if (!/^http:\/\/127\.0\.0\.1:[0-9]{1,5}$/.test(url) || !token || /\s/.test(token))
@@ -64,6 +69,7 @@ export class OpenBotAutomationClient {
       response = await fetch(url + path, {
         method,
         redirect: "error",
+        verbose: false,
         proxy: false,
         headers: {
           Authorization: `Bearer ${token}`,
@@ -88,36 +94,48 @@ export class OpenBotAutomationClient {
     }
   }
   agents() {
-    return this.request(z.array(z.object({ id, name: z.string() })), "/v1/agents");
+    return this.diagnostics.observe("automation.agents", () =>
+      this.request(z.array(z.object({ id, name: z.string() })), "/v1/agents"),
+    );
   }
-  async enqueue(agent: string, text: string, clientMessageId: string) {
-    const result = await this.request(receipt, `${agentPath(agent)}/messages`, "POST", {
-      text,
-      clientMessageId,
+  enqueue(agent: string, text: string, clientMessageId: string) {
+    return this.diagnostics.observe("automation.enqueue", async () => {
+      const result = await this.request(receipt, `${agentPath(agent)}/messages`, "POST", {
+        text,
+        clientMessageId,
+      });
+      const [match] = result.deliveries;
+      if (result.deliveries.length !== 1 || !match || match.recipientAgentId !== agent)
+        throw new BridgeError("protocol", "No unique receipt for target agent");
+      return match.id;
     });
-    const [match] = result.deliveries;
-    if (result.deliveries.length !== 1 || !match || match.recipientAgentId !== agent)
-      throw new BridgeError("protocol", "No unique receipt for target agent");
-    return match.id;
   }
   delivery(agent: string, key: string) {
-    return this.request(delivery, `${agentPath(agent)}/deliveries/${segment(key)}`);
+    return this.diagnostics.observe("automation.delivery", () =>
+      this.request(delivery, `${agentPath(agent)}/deliveries/${segment(key)}`),
+    );
   }
   pending(agent: string) {
-    return this.request(pending, `${agentPath(agent)}/pending`);
+    return this.diagnostics.observe("automation.pending", () =>
+      this.request(pending, `${agentPath(agent)}/pending`),
+    );
   }
   answer(agent: string, key: string, answers: Record<string, string[]>) {
-    return this.request(ok, `${agentPath(agent)}/prompts/${segment(key)}/answer`, "POST", {
-      answers,
-    });
+    return this.diagnostics.observe("automation.answer", () =>
+      this.request(ok, `${agentPath(agent)}/prompts/${segment(key)}/answer`, "POST", { answers }),
+    );
   }
   respond(agent: string, key: string, decision: "accept" | "decline") {
-    return this.request(ok, `${agentPath(agent)}/approvals/${segment(key)}/respond`, "POST", {
-      decision,
-    });
+    return this.diagnostics.observe("automation.respond", () =>
+      this.request(ok, `${agentPath(agent)}/approvals/${segment(key)}/respond`, "POST", {
+        decision,
+      }),
+    );
   }
   clear(agent: string) {
-    return this.request(ok, `${agentPath(agent)}/context/clear`, "POST");
+    return this.diagnostics.observe("automation.clear", () =>
+      this.request(ok, `${agentPath(agent)}/context/clear`, "POST"),
+    );
   }
   /** Bounded wait; expiry does not cancel work in OpenBot. */
   async wait(agent: string, key: string, { attempts = 60, intervalMs = 1000 } = {}) {

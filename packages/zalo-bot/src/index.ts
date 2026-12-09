@@ -148,9 +148,15 @@ export function createRuntime(ctx: DriverContext, http: Http = fetch) {
           const info = z.object({ id }).safeParse(value);
           if (!info.success || info.data.id !== config.botId)
             throw new ProviderError("credentials");
+          ctx.diagnostics?.record("bot.identity", "ok", { provider: ctx.provider });
         })
         .catch((err) => {
           identity = undefined;
+          if (!signal.aborted)
+            ctx.diagnostics?.record("bot.identity", "failed", {
+              provider: ctx.provider,
+              error: err,
+            });
           throw err;
         });
     return identity;
@@ -165,6 +171,9 @@ export function createRuntime(ctx: DriverContext, http: Http = fetch) {
           const update = await call("getUpdates", { timeout: "30" }, signal);
           signal.throwIfAborted();
           pending = normalize(ctx, config.botId, update, false);
+          ctx.diagnostics?.record("bot.poll", pending ? "received" : "skipped", {
+            provider: ctx.provider,
+          });
         }
         // If SQLite is temporarily unavailable, retry this event *before* consuming another.
         if (pending && ctx.allowed(pending.chat)) await ctx.receive(pending);
@@ -178,6 +187,7 @@ export function createRuntime(ctx: DriverContext, http: Http = fetch) {
           failures = 0;
           continue;
         }
+        ctx.diagnostics?.record("bot.poll", "retrying", { provider: ctx.provider, error: err });
         state = "reconnecting";
         await delay(
           Math.min(60_000, 1000 * 2 ** Math.min(failures++, 6)) * (0.75 + Math.random() / 4),
@@ -207,15 +217,33 @@ export function createRuntime(ctx: DriverContext, http: Http = fetch) {
       if (!active || active.signal.aborted || !config.webhookSecret)
         return new Response(null, { status: 404 });
       if (req.method !== "POST") return new Response(null, { status: 405 });
-      if (!equalSecret(config.webhookSecret, req.headers.get("X-Bot-Api-Secret-Token") ?? ""))
+      if (!equalSecret(config.webhookSecret, req.headers.get("X-Bot-Api-Secret-Token") ?? "")) {
+        ctx.diagnostics?.record("bot.webhook", "rejected", {
+          provider: ctx.provider,
+          status: 403,
+          reason: "authentication",
+        });
         return new Response(null, { status: 403 });
+      }
       try {
         const { data } = await jsonBody(req);
         const event = normalize(ctx, config.botId, data, true);
-        if (event && ctx.allowed(event.chat)) await ctx.receive(event);
+        if (!event)
+          ctx.diagnostics?.record("bot.webhook", "skipped", {
+            provider: ctx.provider,
+            reason: "ignored-event",
+          });
+        else if (ctx.allowed(event.chat)) await ctx.receive(event);
         return new Response(null, { status: 200 });
       } catch (err) {
-        return new Response(null, { status: err instanceof InputError ? err.status : 503 });
+        const status = err instanceof InputError ? err.status : 503;
+        ctx.diagnostics?.record("bot.webhook", status >= 500 ? "failed" : "rejected", {
+          provider: ctx.provider,
+          status,
+          error: err,
+          ...(status === 403 && { reason: "stale" }),
+        });
+        return new Response(null, { status });
       }
     },
     async send(chat, body, stillAuthorized = () => true) {

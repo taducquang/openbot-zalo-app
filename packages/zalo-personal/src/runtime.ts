@@ -5,6 +5,7 @@ import {
   LoginQRCallbackEventType as Qr,
   ThreadType,
 } from "zca-js";
+import { noDiagnostics } from "../../core/src/diagnostics";
 import type { Chat, DriverContext, ProviderRuntime } from "../../core/src/types";
 import { readSession, sessionKey } from "./credentials";
 import { normalize } from "./message";
@@ -35,7 +36,20 @@ export function makeRuntime(
   let queue = Promise.resolve(),
     queued = 0,
     nextSend = 0;
+  const diagnostics = ctx.diagnostics ?? noDiagnostics;
+  const fields = { provider: ctx.provider };
   function report(s: string, d = "") {
+    if (s !== state) {
+      if (s === "setup_required" || s === "unpaired")
+        diagnostics.record("personal.login", "degraded", { ...fields, reason: "setup-required" });
+      else if (s === "pair_failed") diagnostics.record("personal.pair", "failed", fields);
+      else if (s === "disconnected")
+        diagnostics.record("personal.listener", "degraded", {
+          ...fields,
+          reason: "competing-login",
+        });
+      else if (s === "connected") diagnostics.record("personal.listener", "started", fields);
+    }
     state = s;
     detail = d;
   }
@@ -55,8 +69,13 @@ export function makeRuntime(
     abort?.();
     old?.listener.stop();
   }
-  function retry(id: number) {
+  function retry(
+    id: number,
+    event: "personal.heartbeat" | "personal.listener" | "personal.login",
+    error?: unknown,
+  ) {
     if (id !== generation) return;
+    diagnostics.record(event, "retrying", error === undefined ? fields : { ...fields, error });
     reset();
     report("reconnecting");
     const delay = Math.min(60_000, options.backoff * 2 ** Math.min(failures++, 10));
@@ -78,15 +97,15 @@ export function makeRuntime(
     const ws = session.listener;
     const beat = async () => {
       if (id !== generation) return;
-      after(options.timeout, () => retry(id));
+      after(options.timeout, () => retry(id, "personal.heartbeat"));
       try {
         await session.keepAlive();
         if (id !== generation) return;
         failures = 0;
         detail = `Last heartbeat: ${new Date().toISOString()}`;
         after(options.heartbeat, () => void beat());
-      } catch {
-        retry(id);
+      } catch (error) {
+        retry(id, "personal.heartbeat", error);
       }
     };
     ws.on("connected", () => {
@@ -99,20 +118,23 @@ export function makeRuntime(
       if (reason === CloseReason.DuplicateConnection || reason === CloseReason.KickConnection) {
         reset();
         report("disconnected", "Resolve competing login or kick before restarting");
-      } else retry(id);
+      } else retry(id, "personal.listener");
     });
     // Keep an error handler on retired emitters (late Node 'error' events throw otherwise).
-    ws.on("error", () => retry(id));
+    ws.on("error", (error) => retry(id, "personal.listener", error));
     ws.on("message", async (m: Message) => {
       if (id !== generation || state !== "connected") return;
       try {
         const event = normalize(ctx, ownId, m);
         if (event && ctx.allowed(event.chat)) await ctx.receive(event);
-      } catch {
-        if (id === generation) detail = "Inbound delivery failed";
+      } catch (error) {
+        if (id === generation) {
+          detail = "Inbound delivery failed";
+          diagnostics.record("personal.receive", "failed", { ...fields, error });
+        }
       }
     });
-    after(options.timeout, () => retry(id));
+    after(options.timeout, () => retry(id, "personal.listener"));
     ws.start({ retryOnClose: false });
   }
   async function connect() {
@@ -132,8 +154,8 @@ export function makeRuntime(
     }
     try {
       listen(await sdk.login(credentials), id);
-    } catch {
-      retry(id);
+    } catch (error) {
+      retry(id, "personal.login", error);
     }
   }
   async function pairLogin(id: number) {
@@ -205,7 +227,7 @@ export function makeRuntime(
           reset();
           report("pair_failed", "Pairing timed out");
         });
-        void pairLogin(id);
+        diagnostics.detached(() => void pairLogin(id));
       }
       return qr ? { state, qr } : { state };
     },
