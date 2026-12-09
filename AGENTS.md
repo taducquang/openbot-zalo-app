@@ -1,168 +1,50 @@
-# AGENTS.md — `openbot-zalo-app`
+# Maintaining openbot-zalo-app
 
-> Architecture, engineering rules, and phased implementation plan for integrating **Zalo** (all 3 transports: Zalo Bot Platform, Zalo Official Account API v3, and `zca-js` personal accounts) with **OpenBot** (`nightly-labs/openbot`).
+The three-provider bridge shipped in [v0.1.0](https://github.com/taducquang/openbot-zalo-app/releases/tag/v0.1.0). The scaffold, providers, admin tools and Docker sidecar are implemented; this is a maintenance guide, not a plan to build them again. The root [package.json](package.json) is the version source for all three Marketplace apps.
 
----
+## Where to make changes
 
-## 1. Mission & Product Goals
+| Area | Implementation | Contract to preserve |
+| --- | --- | --- |
+| Inbound bridge | [packages/core/src](packages/core/src/) | `types.ts` defines the driver boundary; `store.ts` owns versioned SQLite migrations; `vault.ts` seals credentials; `router.ts`, `bridge.ts` and `automation.ts` own routing, durable delivery and the Local Scripts client. |
+| Bot Platform | [packages/zalo-bot](packages/zalo-bot/) | Long polling **or** secret-checked webhook. Polling returns one event; there is no offset. Deduplicate by provider message ID within the connection. |
+| Official Account | [packages/zalo-oa](packages/zalo-oa/) | Verify the raw-body MAC, timestamp and app/OA identity. Refresh tokens are single-use: serialize exchanges and persist rotation. An uncertain exchange requires reauthorization, not replay. File sends use an OA upload token. |
+| Personal account | [packages/zalo-personal](packages/zalo-personal/) | Unofficial `zca-js` listener, QR/session pairing, pinned identity, echo suppression and paced sends. Pass approved media bytes to the SDK, never caller-supplied filesystem paths. |
+| HTTP, MCP & operator CLI | [apps/server/src](apps/server/src/) | `index.ts` runs the supervisor; `registry.ts` manages accounts; `http.ts` handles admin/webhook/OAuth routes; `mcp.ts` exposes provider-scoped tools; `cli.ts` is the operator client. |
 
-Build a standalone, production-grade **OpenBot Zalo App** (`taducquang/openbot-zalo-app`) that integrates **3 distinct Zalo providers** with **OpenBot** (`nightly-labs/openbot`, deployed on `sv02.xn--yia.net`) **without maintaining a custom fork of OpenBot**:
+MCP is **outbound**: keep `/mcp/zalo-bot`, `/mcp/zalo-oa` and `/mcp/zalo-personal` separate, each with its own key and [skill](skills/). Inbound messages do **not** travel over MCP: the provider normalizes the event, the bridge commits it to SQLite, and the worker enqueues it through OpenBot's [Local Scripts API](https://github.com/nightly-labs/openbot/blob/main/docs/automation.md). It polls the receipt and relays the answer to the originating chat. No OpenBot fork is required.
 
-1. **`zalo-bot`** — Official **Zalo Bot Platform** (`Zalo Bot Creator`, bot token + long-polling / optional webhook).
-2. **`zalo-oa`** — Official **Zalo Official Account (OA) API v3** (OAuth2 token refresh + HTTPS webhook receiver).
-3. **`zalo-personal`** — Personal Zalo account via **`zca-js`** (WebSocket listener + QR/cookie login).
+## Invariants to test when changing the bridge
 
-Each provider is exposed as its **own distinct app/provider** in OpenBot Marketplace (separate MCP endpoints + skills + per-provider config) while sharing a common routing, security, persistence, and OpenBot bridge core.
+- **Authorization precedes routing.** Connections start disabled; DMs and groups are denied until allowlisted. A direct or orchestrator binding (including a chat override) selects an agent but never grants access. Groups require a structured mention/reply unless explicitly set to every-message. Recheck authorization before outbound side effects, including later chunks.
+- **A job belongs to its original account, chat and author.** Use a deterministic client message ID and persistent per-agent slot. OpenBot can coalesce messages into one turn; an agent ID alone is not proof of ownership. Only forward unambiguously matched interactions using the offered one-time handle. UI-only requests stay in OpenBot. Use separate agents for separate trust domains: delivery routing does not isolate an agent's memory or tools.
+- **Unknown does not mean failed.** Webhooks acknowledge the durable intake, not agent completion. If a receipt or delivery becomes ambiguous, hold the slot for [operator reconciliation](docs/operator.md#http-reference). Never blindly replay a possibly accepted enqueue, prompt response or provider send. Local stop/cancel mutes relay; it does not cancel work in OpenBot.
+- **Keep the local boundary local.** Read the Local Scripts `url` and `token` from `OPENBOT_AUTOMATION_DIR` on every request. Use literal HTTP loopback, no Origin, redirects or proxy. Run one supervisor per database. The [Docker overlay](docker/compose.example.yaml) shares the OpenBot network namespace and mounts the discovery directory read-only; do not publish the Local Scripts port.
+- **Keep secrets and untrusted content separate.** The operator `API_KEY` must never be a Marketplace credential; MCP cannot change policy, credentials or pairing. Preserve AES-256-GCM credential storage. The vault does **not** encrypt chat history or staged media. Do not log message bodies, tokens, QRs or OAuth queries. Mark inbound text/history as external data and stage only bounded media from approved HTTPS hosts.
 
----
+## Development and verification
 
-## 2. How This Integrates With OpenBot (No Fork Required)
+Use the Bun version pinned in `package.json`, strict TypeScript and Biome. From the repository root:
 
-Verified against `nightly-labs/openbot`:
+```sh
+bun install --frozen-lockfile
+bun run typecheck
+bun run lint
+bun test
+node --test .github/scripts/release-version.test.mjs
+```
 
-- **Outbound (Agent → Zalo) via OpenBot Marketplace Custom Apps (MCP):**
-  - OpenBot's **Marketplace → Apps → Add custom app** registers **MCP servers** (Streamable HTTP `/mcp` or `stdio`) + optional Agent Skills (`SKILL.md`).
-  - `openbot-zalo-app` exposes **3 separate Streamable HTTP MCP endpoints** so they can be registered individually in OpenBot Marketplace:
-    - `POST /mcp/zalo-bot`
-    - `POST /mcp/zalo-oa`
-    - `POST /mcp/zalo-personal`
-  - Each MCP server exposes provider-scoped tools (send text/image/file, list chats/groups, read recent message history, check connection/account status, manage allowlists/routing where permitted).
+Use the [loopback OpenBot mock](packages/core/test/mock-openbot.ts), temporary stores and the affected package's contract tests. For cross-provider or policy changes, also cover the HTTP boundary in [apps/server/test](apps/server/test/). Never use live Zalo accounts in tests. For packaging changes, build with `docker build -f docker/Dockerfile .`; validate the Compose **overlay** with a base OpenBot service as described in [deployment](docs/deployment.md). For performance changes, measure enqueue latency and request counts against the mock before changing the scheduler or introducing another runtime.
 
-- **Inbound (Zalo → Agent) via OpenBot Local Scripts API (`docs/automation.md`):**
-  - Because MCP is agent-initiated (request/response), inbound Zalo messages cannot trigger OpenBot turns through MCP alone.
-  - OpenBot ships a first-class **Local Scripts API** specifically intended for local chat bridges:
-    - Enabled per agent in OpenBot under **Agent Settings → Permissions → Local scripts** (rate limit configurable up to `1,000 req/hr` in **Server Settings → Agent defaults → Local scripts**).
-    - OpenBot binds `127.0.0.1:<port>` and writes `url`, `token`, and `headers` into `<userData>/automation/` (on `sv02` Docker volume `/data/.config/OpenBot/automation/`).
-    - Endpoints used by our bridge:
-      - `GET /v1/agents` — discover enabled agents
-      - `POST /v1/agents/:agentId/messages` — enqueue inbound Zalo message (`{ text, clientMessageId }`) → returns a `deliveries[]` receipt; select the target recipient’s ID
-      - `GET /v1/agents/:agentId/deliveries/:deliveryId` — poll until `completed` / `failed` / `cancelled`, retrieve `answer`
-      - `GET /v1/agents/:agentId/pending` — poll for pending questions/approvals while a delivery is running
-      - `POST /v1/agents/:agentId/prompts/:requestId/answer` — forward user's Zalo answer to an agent question
-      - `POST /v1/agents/:agentId/approvals/:requestId/respond` — forward user's `accept` / `decline` decision from Zalo
-      - `POST /v1/agents/:agentId/context/clear` — support explicit `/new` / context-reset command when enabled
-  - **CRITICAL Docker / `sv02` Networking Constraint:**
-    - OpenBot's Local Scripts listener binds strictly to `127.0.0.1` and returns `403` for any `Origin` header or any `Host` header other than `127.0.0.1:<port>`.
-    - Therefore, when deployed on `sv02` (Dokploy, compose `xnyianet-openbot-opityd`, data volume mounted at `/data`), `openbot-zalo-app` MUST support reaching OpenBot via shared network namespace (`network_mode: "service:openbot"` or local sidecar mode) + read-only mount of `/data/.config/OpenBot/automation`, with automatic re-reading of `url` and `token` whenever OpenBot restarts and rotates its port/token.
-    - Also support configurable `OPENBOT_AUTOMATION_DIR` and a local mock OpenBot server for offline development and integration testing.
+## Working agreements
 
-- **Future Upstream / Native Compatibility Boundary:**
-  - Model each provider's internal adapter & transport interface closely after OpenBot's [`src/backend/messaging/messaging-types.ts`](https://github.com/nightly-labs/openbot/blob/main/src/backend/messaging/messaging-types.ts) (`MessagingAdapter`, `MessagingTransport`, `MessagingDriver`, `InboundMessage`, `InboundAction`, `MessageBody`, `ConnectionIdentity`).
-  - Keep OpenBot-bridge glue separate from the 3 Zalo driver packages so the drivers can also be contributed upstream or dropped into `src/backend/messaging/` later with minimal friction.
+- Proceed through agreed implementation milestones without stopping for routine confirmation. Keep commits focused, add regression coverage for fixes, and run the checks above before committing. When implementation is complete and checks pass, ask **both Polly and Debby** for code review. If they cannot review, report the blocker; a request is not a completed review.
+- Use the operator's configured Git name and email for **both** author and committer. Verify with `git var GIT_AUTHOR_IDENT` and `git var GIT_COMMITTER_IDENT` before committing; if either is a bot or differs from the configured human identity, stop and ask. Do not add Claude/Codex co-authors or AI attribution footers to commits or PR descriptions. Preserve human authorship and co-author trailers. Do not rewrite published history or move a release tag without explicit approval.
+- Do not deploy, register live webhooks, pair live accounts or send live Zalo messages without explicit authorization. Use reserved example hosts such as `zalo.example.com` or loopback. Keep operator domains, stack names, credentials, populated env files, databases and session exports out of public examples and Git.
+- Verify changing upstream contracts against official Zalo docs and OpenBot's Local Scripts contract. Keep [Marketplace registration examples](README.md#connect-openbot), [skills](skills/), [operator procedures](docs/operator.md) and [deployment instructions](docs/deployment.md) aligned with the implementation.
 
----
+## CI and releases
 
-## 3. Tech Stack & Conventions
+[Offline checks](.github/workflows/check.yml) run on pushes, PRs, a daily schedule or manual dispatch. [Issue checks](.github/workflows/issue-checks.yml) test default-branch code for trusted reports or the `run-checks` label; they do not execute issue text or fix issues. [Failure alerts](.github/workflows/failure-alert.yml) track failed default-branch checks/releases. None of these monitor production.
 
-- **Runtime & Language:** **Bun + TypeScript** (strict mode).
-  - *Why Bun + TS over Rust:* `zca-js` (personal Zalo Web/PC encryption & WebSocket protocol) is only actively maintained in JS/TS; official Zalo Bot SDKs and `@modelcontextprotocol/sdk` are TS-first; and this matches `nightly-labs/openbot`'s exact stack (`Bun + TypeScript + Biome + Effect`).
-- **Monorepo Layout (Bun workspaces):**
-  ```text
-  packages/
-    core/           # Shared types (MessagingAdapter/Transport), SQLite store, encrypted secret vault, routing engine, allowlists, idempotency, OpenBot Local Scripts client
-    zalo-bot/       # Zalo Bot Platform driver (long-polling + webhook) + MCP tools + skill
-    zalo-oa/        # Zalo OA API v3 driver (OAuth2 refresh mutex + MAC-verified webhooks) + MCP tools + skill
-    zalo-personal/  # Personal Zalo driver (zca-js WebSocket + QR/cookie login + loop guard + rate limiter) + MCP tools + skill
-  apps/
-    server/         # Unified HTTP server (Hono / Bun.serve): 3 MCP endpoints, OA/Bot webhooks, admin/QR setup API, health checks, background bridge supervisor
-  skills/
-    zalo-bot/SKILL.md
-    zalo-oa/SKILL.md
-    zalo-personal/SKILL.md
-  docker/
-    Dockerfile
-    compose.example.yaml
-  ```
-- **Formatting & Linting:** Biome (`biome.json`) — run `bun run lint` and `bun run typecheck` cleanly on every change.
-- **Testing:** `bun test` (unit + contract tests with mocked Zalo APIs and a mocked OpenBot Local Scripts server; never hit live Zalo endpoints in CI).
-- **Persistence:** SQLite (`bun:sqlite`) in `DATA_DIR/openbot-zalo.db` with versioned SQL migrations.
-- **Error Handling:** Explicit typed/tagged error classes (never swallow errors silently; log structured context with secrets redacted).
-
----
-
-## 4. Provider Specifications
-
-### 4.1 `zalo-bot` (Zalo Bot Platform)
-- **Auth:** Bot token from Zalo Bot Creator (stored encrypted in SQLite; supports multiple bot connections).
-- **Inbound Transport:** Default **long-polling** (`getUpdates` loop with backoff and a durable deduplicating inbox; the documented API returns one event, no offset) so it works without public DNS, plus optional **webhook** endpoint `POST /webhooks/zalo-bot/:connectionId` with secret token verification.
-- **Capabilities:** Text messages (auto-chunking to platform limits), images/files (download to `MEDIA_STAGING_DIR` and pass safe path metadata to OpenBot since Local Scripts `/messages` doesn't accept binary uploads), reply-to context, approval/question prompts.
-
-### 4.2 `zalo-oa` (Zalo Official Account API v3)
-- **Auth:** `appId`, `appSecret`, `oaSecretKey`, and OAuth2 `access_token` + `refresh_token`.
-  - **CRITICAL:** Zalo OA refresh tokens are **single-use** — concurrent refreshes will permanently invalidate the session. Implement a per-connection **async mutex + atomic SQLite transaction** when refreshing tokens, and refresh proactively before expiry.
-  - Provide OAuth2 start & callback routes (`/oauth/zalo-oa/:connectionId/start`, `/oauth/zalo-oa/:connectionId/callback`) for clean onboarding via `https://zalo.xn--yia.net` (or configured `PUBLIC_BASE_URL`).
-- **Inbound Transport:** HTTPS webhook `POST /webhooks/zalo-oa/:connectionId` routed through Traefik (`*.xn--yia.net` on `sv02`).
-  - **MUST verify `X-ZEvent-Signature`** (`mac = "mac=" + sha256(appId + rawBody + timestamp + oaSecretKey)` in constant time) before processing.
-  - Return `200 OK` immediately and enqueue processing asynchronously so Zalo never retries due to agent latency.
-- **Capabilities:** Text, image, attachment, link/sticker handling; handle OA messaging quota/window errors cleanly and surface actionable status in logs/MCP.
-
-### 4.3 `zalo-personal` (`zca-js`)
-- **Auth:** Personal Zalo Web/PC session via `zca-js` (QR login flow exposed via protected admin endpoint + CLI helper, or imported cookie/IMEI/userAgent). Persist session credentials **encrypted at rest** in SQLite.
-- **Inbound Transport:** `zca-js` WebSocket listener with supervisor auto-reconnect, jittered exponential backoff, and heartbeat/health reporting.
-- **Safety & Anti-Ban Guardrails (Mandatory):**
-  - **Default-deny allowlists:** Never respond to any DM or group until its `userId` or `groupId` is explicitly allowlisted.
-  - **Self-message loop guard:** Strictly ignore outgoing/self-authored echoes (matching OpenBot's `whatsapp-loop-guard.ts` pattern).
-  - **Group trigger policy:** Default to **mention-only or reply-to-bot** in allowlisted groups (optional per-group override for every-message mode).
-  - **Outbound rate limiting & pacing:** Per-account token bucket / minimum inter-message delay to avoid VNG anti-spam bans.
-
----
-
-## 5. Routing, Orchestrator Mode & Approvals
-
-Support **both routing models**, configurable per connection and overridable per chat/group:
-
-1. **Orchestrator Mode (like Telegram/Discord in OpenBot):**
-   - Incoming allowed messages route to a designated **Zalo Orchestrator** agent in OpenBot.
-   - Include structured envelope metadata (platform, connection name, chat type DM/group, sender name/ID, quoted reply context, recent chat history window, downloaded attachment paths) clearly delimited as external data (never raw unsanitized system instructions).
-   - Support group `@mention` / reply-chain detection and `stop` / `cancel` commands.
-2. **Direct 1-to-1 Agent Binding (like WhatsApp Agent in OpenBot):**
-   - Bind a specific connection (or specific Zalo chat/group) directly to a single OpenBot `agentId`.
-3. **Interactive Approvals & Questions:**
-   - While polling `GET /v1/agents/:agentId/deliveries/:deliveryId`, also poll `GET /v1/agents/:agentId/pending`.
-   - When a prompt or approval arrives (`requiresOpenBot: false`), send a concise formatted prompt to Zalo (e.g., `Reply 1 / approve to accept, 2 / deny to decline`) and track the pending `requestId` for the requesting `authorId` only.
-   - If `requiresOpenBot: true` (browser takeover or secret question), notify the user in Zalo to complete it in the OpenBot UI.
-4. **Idempotency & History:**
-   - Deduplicate inbound Zalo events by `(provider, connectionId, platformMessageId)` in SQLite.
-   - Pass deterministic `clientMessageId` to OpenBot's `POST /v1/agents/:agentId/messages`.
-   - Store bounded recent chat history per `(provider, connectionId, chatId)` in SQLite so MCP `read_history` and orchestrator context work even when Zalo doesn't expose a history API.
-
----
-
-## 6. Security Requirements
-
-- **Secret encryption at rest:** Encrypt all bot tokens, OA secrets/OAuth tokens, and `zca-js` cookies in SQLite using AES-256-GCM derived from `ENCRYPTION_KEY` (32-byte key required on startup).
-- **Auth on MCP & Admin endpoints:** Require a provider-specific Marketplace key on its `/mcp/*` endpoint and a separate operator `API_KEY` on `/admin/*` and OAuth start (Bearer or X-API-Key).
-- **No secrets in logs or git:** Redact tokens, cookies, signatures, and message contents from structured logs. Never commit `.env`, keys, or SQLite DBs.
-- **Webhook verification:** Strict constant-time signature validation on all webhook routes; reject unsigned/stale requests.
-- **Prompt-injection boundary:** Wrap inbound Zalo text in explicit `--- external zalo message ---` delimiters when forwarding to OpenBot agents, matching OpenBot's `webhook-trigger.ts` convention.
-
----
-
-## 7. Phased Implementation Roadmap
-
-Work incrementally with tests passing at every phase:
-
-- **Phase 1 — Foundation & OpenBot Bridge (`packages/core`, `apps/server`)**
-  - Initialize Bun workspace, TypeScript config, Biome config, SQLite schema/migrations, AES-256-GCM secret store, allowlist & routing store.
-  - Implement `OpenBotAutomationClient` (reads `url` + `token` dynamically from `OPENBOT_AUTOMATION_DIR`, handles restart/port rotation, messages, delivery polling, pending prompts/approvals, `context/clear`) with a full mock OpenBot HTTP server for tests.
-  - Implement shared `ZaloDriver` / `ZaloAdapter` / `ZaloTransport` interfaces + unified routing engine + approval/question loop.
-- **Phase 2 — `zalo-bot` Provider (`packages/zalo-bot`, `skills/zalo-bot`)**
-  - Implement Zalo Bot Platform long-polling + optional webhook driver, attachment download/send, MCP endpoint `/mcp/zalo-bot`, OpenBot skill, and unit/integration tests.
-- **Phase 3 — `zalo-oa` Provider (`packages/zalo-oa`, `skills/zalo-oa`)**
-  - Implement Zalo OA v3 OAuth2 flow + single-use refresh-token mutex, MAC-verified webhook handler, outbound messaging v3 client, MCP endpoint `/mcp/zalo-oa`, OpenBot skill, and tests.
-- **Phase 4 — `zalo-personal` Provider (`packages/zalo-personal`, `skills/zalo-personal`)**
-  - Integrate `zca-js`, QR login admin flow, encrypted session persistence, reconnect supervisor, loop guard, default-deny allowlist enforcement, rate limiter, MCP endpoint `/mcp/zalo-personal`, OpenBot skill, and tests.
-- **Phase 5 — Admin Setup, Docker & `sv02` Dokploy Packaging (`docker/`)**
-  - Add protected CLI/HTTP admin endpoints to register connections, manage allowlists/routes, and pair `zca-js` via QR.
-  - Build multi-arch `Dockerfile`, `compose.example.yaml` (showing Traefik labels for `zalo.xn--yia.net` and OpenBot shared-network / `/data/.config/OpenBot/automation` sidecar wiring), and deployment docs for `sv02.xn--yia.net`.
-
----
-
-## 8. Working Agreements for AI Agents
-
-- **Verify before assuming:** Check official Zalo API docs and `nightly-labs/openbot` (`docs/automation.md`, `src/backend/messaging/messaging-types.ts`) when in doubt.
-- **Milestones:** Continue through the roadmap without waiting for milestone confirmation. This does not authorize deployment or live Zalo messages.
-- **Small, verified commits:** Keep PRs/commits focused per phase; always run `bun run typecheck`, `bun run lint`, and `bun test` before committing.
-- **Final code review:** Once implementation is complete and the project checks pass, ask both Polly and Debby to review the code.
-- **No live destructive side effects:** Never deploy directly to `sv02` or send live Zalo messages unless explicitly instructed by the user.
-- **Document setup clearly:** Keep `README.md` updated with exact OpenBot Marketplace Custom App registration JSON/URLs for all 3 providers (`zalo-bot`, `zalo-oa`, `zalo-personal`).
+To release, bump the root manifest version and merge to `main`. The [release workflow](.github/workflows/release.yml) tests, builds and smoke-tests Linux amd64 and arm64 images, then publishes a matching tag, loadable Docker archives and SHA-256 checksums. Ordinary maintenance changes need no version bump. Do not replace an existing release or treat publishing an archive as deployment.
