@@ -7,3 +7,6 @@ data/
 *.db-*
 *.sqlite*
 coverage/
+.private/
+secrets/
+*.qr.png

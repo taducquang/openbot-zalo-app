@@ -1,0 +1,17 @@
+**
+!package.json
+!bun.lock
+!packages/
+!packages/**/
+!packages/*/package.json
+!packages/*/src/*.ts
+!packages/*/cli/*.ts
+!apps/
+!apps/server/
+!apps/server/package.json
+!apps/server/src/
+!apps/server/src/*.ts
+!skills/
+!skills/*/
+!skills/*/SKILL.md
+**/node_modules

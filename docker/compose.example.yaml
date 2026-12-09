@@ -1,0 +1,41 @@
+# Overlay for the existing OpenBot compose PROJECT. See docs/deployment.md.
+services:
+  openbot:
+    volumes:
+      - ${MEDIA_HOST_DIR:?set absolute private media directory}:/bridge-media:ro
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.openbot-zalo.rule: "Host(`zalo.xn--yia.net`) && (PathPrefix(`/webhooks/zalo-bot/`) || PathPrefix(`/webhooks/zalo-oa/`) || PathRegexp(`^/oauth/zalo-oa/[a-zA-Z0-9_-]+/callback$$`) || Path(`/mcp/zalo-bot`) || Path(`/mcp/zalo-oa`) || Path(`/mcp/zalo-personal`))"
+      traefik.http.routers.openbot-zalo.entrypoints: websecure
+      traefik.http.routers.openbot-zalo.tls: "true"
+      traefik.http.routers.openbot-zalo.service: openbot-zalo
+      traefik.http.services.openbot-zalo.loadbalancer.server.port: "3136"
+  zalo-bridge:
+    build:
+      context: ${BRIDGE_REPO:?set absolute path to this checkout}
+      dockerfile: docker/Dockerfile
+    network_mode: "service:openbot"
+    depends_on:
+      - openbot
+    restart: unless-stopped
+    read_only: true
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    tmpfs: [/tmp]
+    user: "${BRIDGE_UID:-1000}:${BRIDGE_GID:-1000}"
+    environment:
+      HOST: 0.0.0.0
+      PORT: "3136"
+      PUBLIC_BASE_URL: https://zalo.xn--yia.net
+      DATA_DIR: /var/lib/openbot-zalo
+      MEDIA_STAGING_DIR: /bridge-media
+      OPENBOT_AUTOMATION_DIR: /run/openbot/automation
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?set a persistent 64-hex vault key}
+      API_KEY: ${API_KEY:?set an operator-only key}
+      MCP_ZALO_BOT_KEY: ${MCP_ZALO_BOT_KEY:?set a separate Bot Marketplace key}
+      MCP_ZALO_OA_KEY: ${MCP_ZALO_OA_KEY:?set a separate OA Marketplace key}
+      MCP_ZALO_PERSONAL_KEY: ${MCP_ZALO_PERSONAL_KEY:?set a separate personal Marketplace key}
+    volumes:
+      - ${DATA_HOST_DIR:?set absolute private database directory}:/var/lib/openbot-zalo
+      - ${MEDIA_HOST_DIR:?set absolute private media directory}:/bridge-media
+      - ${OPENBOT_AUTOMATION_HOST_DIR:?set actual host automation directory}:/run/openbot/automation:ro
