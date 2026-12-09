@@ -142,7 +142,12 @@ export class Bridge {
   constructor(
     private store: Store,
     private client: OpenBotAutomationClient,
-    private send: (c: Connection, chat: Chat, text: string) => Promise<void>,
+    private send: (
+      c: Connection,
+      chat: Chat,
+      text: string,
+      stillAuthorized?: () => boolean,
+    ) => Promise<void>,
     private stage?: (event: InboundMessage) => Promise<InboundMessage>,
   ) {}
   private running?: Promise<void>;
@@ -239,7 +244,9 @@ export class Bridge {
   private async emit(j: Job, text: string) {
     if (!this.authorized(j)) return;
     const e = eventOf(j);
-    await this.send({ provider: e.provider, connectionId: e.connectionId }, e.chat, text);
+    await this.send({ provider: e.provider, connectionId: e.connectionId }, e.chat, text, () =>
+      this.authorized(j),
+    );
   }
   private async work() {
     const free = `NOT EXISTS(SELECT 1 FROM bridge_jobs b WHERE b.agent=j.agent AND b.phase IN ${active})`;

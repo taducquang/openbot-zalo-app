@@ -136,7 +136,7 @@ test("inbox survives restart; duplicate receives and concurrent ticks enqueue on
   await bridge.tick();
   await bridge.tick();
   expect(host.enqueue).toHaveBeenCalledTimes(2);
-  expect(send.mock.calls).toEqual([
+  expect(send.mock.calls.map(([connection, chat, text]) => [connection, chat, text])).toEqual([
     [{ provider: "zalo-bot", connectionId: "bot" }, alice.chat, "answer-1"],
     [{ provider: "zalo-bot", connectionId: "bot" }, group.chat, "answer-2"],
   ]);

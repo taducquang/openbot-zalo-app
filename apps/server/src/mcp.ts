@@ -1,7 +1,15 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import type { Chat, Connection, Media, Provider, ProviderRuntime, Store } from "@openbot-zalo/core";
+import type {
+  Chat,
+  Connection,
+  OutboundBody,
+  Provider,
+  ProviderRuntime,
+  Store,
+} from "@openbot-zalo/core";
+import { ProviderError } from "@openbot-zalo/core";
 import { z } from "zod";
 
 export interface McpServices {
@@ -68,7 +76,21 @@ async function result(
   } catch (error) {
     return {
       isError: true,
-      content: [{ type: "text", text: error instanceof ToolFailure ? error.message : fallback }],
+      content: [
+        {
+          type: "text",
+          text:
+            error instanceof ToolFailure
+              ? error.message
+              : error instanceof ProviderError && error.reason === "quota"
+                ? "Provider quota reached. Check account limits before retrying."
+                : error instanceof ProviderError && error.reason === "recipient"
+                  ? "Recipient not eligible. Check the OA messaging window."
+                  : error instanceof ProviderError && error.reason === "credentials"
+                    ? "Connection needs operator authorization."
+                    : fallback,
+        },
+      ],
     };
   }
 }
@@ -86,7 +108,7 @@ function makeServer(provider: Provider, services: McpServices) {
       throw new ToolFailure("Chat not allowlisted for this connection.");
     return c;
   }
-  function send(connectionId: string, chat: Chat, body: { text: string; media?: Media }) {
+  function send(connectionId: string, chat: Chat, body: OutboundBody) {
     return result(async () => {
       const runtime = services.runtime(allowed(connectionId, chat));
       if (!runtime)
@@ -149,6 +171,7 @@ function makeServer(provider: Provider, services: McpServices) {
   );
   if (provider !== "zalo-personal") {
     for (const kind of ["image", "file"] as const) {
+      if (provider === "zalo-oa" && kind === "file") continue;
       server.registerTool(
         `send_${kind}`,
         {
@@ -160,6 +183,23 @@ function makeServer(provider: Provider, services: McpServices) {
       );
     }
   }
+  if (provider === "zalo-oa")
+    server.registerTool(
+      "send_file",
+      {
+        description:
+          "Send an existing OA file upload by its provider-issued file token. No local paths or URLs.",
+        inputSchema: destination.extend({
+          fileToken: z
+            .string()
+            .min(1)
+            .max(2048)
+            .regex(/^[A-Za-z0-9._~=-]+$/),
+        }),
+      },
+      ({ connectionId, chat, fileToken }) =>
+        send(connectionId, chat, { text: "", media: { kind: "oa-file", token: fileToken } }),
+    );
   return server;
 }
 
