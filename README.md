@@ -8,6 +8,24 @@ Three **separate** Marketplace custom apps share one Bun + TypeScript service. M
 | `zalo-oa` | OAuth v4 PKCE; timestamped raw-body MAC + OA/app ID checks | OA v3 customer-service DM, image by URL, file by **OA upload token** |
 | `zalo-personal` | Unofficial `zca-js` WebSocket, QR or encrypted session import | Paced text, image or document upload from bounded, DNS-pinned CDN reads; never a local path |
 
+## Releases
+
+[GitHub Releases](https://github.com/taducquang/openbot-zalo-app/releases) provides ready-to-load Linux Docker images for **amd64** and **arm64**. In an empty directory, select your platform and verify the archive before loading it:
+
+```sh
+tag=v0.1.0  # select the release to install
+arch=arm64  # use amd64 on x86-64
+archive="openbot-zalo-app-$tag-linux-$arch.tar.gz"
+gh release download "$tag" -R taducquang/openbot-zalo-app -p "$archive" -p SHA256SUMS
+sha256sum --check --ignore-missing SHA256SUMS && docker load --input "$archive"
+```
+
+The image tag is `openbot-zalo-app:<version>` (without the leading `v`). Loading it does not start the bridge. See [sidecar setup](docs/deployment.md) before running it.
+
+**To cut a release**, change `version` in the root `package.json` and merge to `main`. The private workspaces ship together, and all three MCP servers advertise that version. [The release workflow](.github/workflows/release.yml) tests the code, builds and health-checks each native image without network access at runtime, then creates the matching `v<version>` tag and GitHub Release with archives and SHA-256 checksums. No registry credentials or deployment access are required. Unrelated manifest edits do not release. Stable versions and prereleases such as `0.2.0-rc.1` are supported; Docker tags do not support SemVer `+build` metadata.
+
+A matching `v*` tag on a commit in `main`'s history can also trigger the workflow. To retry a transient failure, rerun the failed Actions run. Published releases and tags are never replaced; if an upload left a draft, inspect it before retrying.
+
 ## Start locally
 
 Use Bun **1.4.5**. Tests use mocks, temporary SQLite databases and loopback HTTP; no accounts or live Zalo messages are needed.

@@ -17,6 +17,6 @@
     "lineWidth": 100
   },
   "files": {
-    "includes": ["**/*.ts", "**/*.json"]
+    "includes": ["**/*.ts", "**/*.json", ".github/scripts/*.mjs"]
   }
 }
