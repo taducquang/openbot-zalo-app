@@ -31,7 +31,7 @@ bun install --frozen-lockfile
 bun run typecheck
 bun run lint
 bun test
-node --test .github/scripts/release-version.test.mjs
+node --test .github/scripts/*.test.mjs
 ```
 
 Use the [loopback OpenBot mock](packages/core/test/mock-openbot.ts), temporary stores and the affected package's contract tests. For cross-provider or policy changes, also cover the HTTP boundary in [apps/server/test](apps/server/test/). Never use live Zalo accounts in tests. For packaging changes, build with `docker build -f docker/Dockerfile .`; validate the Compose **overlay** with a base OpenBot service as described in [deployment](docs/deployment.md). For performance changes, measure enqueue latency and request counts against the mock before changing the scheduler or introducing another runtime.
@@ -45,6 +45,6 @@ Use the [loopback OpenBot mock](packages/core/test/mock-openbot.ts), temporary s
 
 ## CI and releases
 
-[Offline checks](.github/workflows/check.yml) run on pushes, PRs, a daily schedule or manual dispatch. [Issue checks](.github/workflows/issue-checks.yml) test default-branch code for trusted reports or the `run-checks` label; they do not execute issue text or fix issues. [Failure alerts](.github/workflows/failure-alert.yml) track failed default-branch checks/releases. None of these monitor production.
+[Offline checks](.github/workflows/check.yml) run on pushes, PRs, a daily schedule or manual dispatch. [Issue checks](.github/workflows/issue-checks.yml) test default-branch code for trusted reports or the `run-checks` label; they do not execute issue text or fix issues. [Failure alerts](.github/workflows/failure-alert.yml) track failed default-branch checks/releases. The [Parts Finder watcher](.github/workflows/parts-finder-watcher.yml) replies only to recognized new trace reports on open issue #2 ([scope and controls](docs/bot-trace.md#issue-2-watcher)). None of these monitor production.
 
 To release, bump the root manifest version and merge to `main`. The [release workflow](.github/workflows/release.yml) tests, builds and smoke-tests Linux amd64 and arm64 images, then publishes a matching tag, loadable Docker archives and SHA-256 checksums. Ordinary maintenance changes need no version bump. Do not replace an existing release or treat publishing an archive as deployment.

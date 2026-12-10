@@ -23,5 +23,5 @@ jobs:
       - run: bun run typecheck
       - run: bun run lint
       - run: bun test
-      - run: node --test .github/scripts/release-version.test.mjs
+      - run: node --test .github/scripts/*.test.mjs
       - run: docker build -f docker/Dockerfile -t openbot-zalo:ci .

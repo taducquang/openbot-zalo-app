@@ -31,3 +31,9 @@ If the trace prints a setup issue and exits, there is no need to send anything. 
 | `capture=sample-limit / unavailable` | Busy connection: repeat during a quieter window / the recorder could not read the expected database (check local path, permissions and schema). |
 
 Samples are numbered **only within this run**. They represent new non-command jobs on the chosen connection, not specific people. The recorder polls every two seconds, prints changes only, and stops after eight samples if a ninth appears. Fast intermediate states may not be observed. Existing jobs are excluded; unknown states are reported as `other`, never as raw database values. There is no automatic upload.
+
+## Issue #2 watcher
+
+On [Parts Finder #2](https://github.com/taducquang/openbot-zalo-app/issues/2), a GitHub Action handles **new comments**, not a five-minute timer. The original reporter (including its GitHub App) or a repository owner, member or collaborator can post one redacted recorder report per comment. Start the comment with the contiguous `zalo-trace` lines, optionally in a text code block; a note about what appeared in the chat can follow.
+
+The watcher posts fixed guidance once per recognized report. It does not read the bridge, run commands from comments, call an AI service, change permissions, or close the issue. Prose, quotations, unrecognized results and multi-sample traces are left for a maintainer. Old comments and edits are not replayed. No new comment means no check; a closed issue gets no reply. To stop it independently, disable **Parts Finder issue watcher** in the repository’s Actions tab.
