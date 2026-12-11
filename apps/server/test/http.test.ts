@@ -451,3 +451,53 @@ test("Bot and OA webhook rejections log what failed but never include the signat
     );
   expect(lines.join("")).not.toContain("private-canary");
 });
+
+test("/mcp/admin requires API_KEY and manages wildcard and per-chat allowlist", async () => {
+  await call("/admin/connections", "POST", key, account);
+  const rpc = (method: string, params: Record<string, unknown> = {}) => ({
+    jsonrpc: "2.0",
+    id: 1,
+    method,
+    params,
+  });
+  const accept = { Accept: "application/json, text/event-stream" };
+  expect((await call("/mcp/admin", "POST", botKey, rpc("tools/list"), accept)).status).toBe(401);
+  const allowRes = await call(
+    "/mcp/admin",
+    "POST",
+    key,
+    rpc("tools/call", {
+      name: "admin_allow_chat",
+      arguments: {
+        provider: "zalo-bot",
+        connectionId: "billing",
+        chat: { kind: "dm", id: "*" },
+      },
+    }),
+    accept,
+  );
+  expect(allowRes.status).toBe(200);
+  const allowBody = await allowRes.json();
+  expect(allowBody.result.isError).not.toBe(true);
+  expect(store.isAllowed({ provider: "zalo-bot", connectionId: "billing" }, { kind: "dm", id: "999" })).toBe(
+    true,
+  );
+  const revokeRes = await call(
+    "/mcp/admin",
+    "POST",
+    key,
+    rpc("tools/call", {
+      name: "admin_revoke_chat",
+      arguments: {
+        provider: "zalo-bot",
+        connectionId: "billing",
+        chat: { kind: "dm", id: "*" },
+      },
+    }),
+    accept,
+  );
+  expect(revokeRes.status).toBe(200);
+  expect(store.isAllowed({ provider: "zalo-bot", connectionId: "billing" }, { kind: "dm", id: "999" })).toBe(
+    false,
+  );
+});

@@ -58,6 +58,24 @@ CREATE TABLE secrets (provider TEXT NOT NULL, connection TEXT NOT NULL, name TEX
     AND (scope=NEW.scope OR (NEW.scope='' AND NOT EXISTS (SELECT 1 FROM routes r WHERE r.provider=NEW.provider AND r.connection=NEW.connection AND r.scope=bridge_jobs.scope)))
     AND (agent!=NEW.agentId OR mode!=NEW.mode);
    END;`,
+  `DROP TRIGGER IF EXISTS bridge_revoked;
+   DROP TRIGGER IF EXISTS bridge_send_revoked;
+   CREATE TRIGGER bridge_revoked AFTER DELETE ON allowlist BEGIN
+    UPDATE bridge_jobs SET muted=1 WHERE phase!='done' AND provider=OLD.provider AND connection=OLD.connection
+      AND (
+        scope=OLD.scope
+        OR (OLD.scope='["dm","*"]' AND scope LIKE '["dm",%' AND NOT EXISTS (SELECT 1 FROM allowlist a WHERE a.provider=OLD.provider AND a.connection=OLD.connection AND a.scope=bridge_jobs.scope))
+        OR (OLD.scope='["group","*"]' AND scope LIKE '["group",%' AND NOT EXISTS (SELECT 1 FROM allowlist a WHERE a.provider=OLD.provider AND a.connection=OLD.connection AND a.scope=bridge_jobs.scope))
+      );
+   END;
+   CREATE TRIGGER bridge_send_revoked AFTER DELETE ON allowlist BEGIN
+    UPDATE bridge_jobs SET muted=1 WHERE outcome='outbound-claimed' AND provider=OLD.provider AND connection=OLD.connection
+      AND (
+        scope=OLD.scope
+        OR (OLD.scope='["dm","*"]' AND scope LIKE '["dm",%' AND NOT EXISTS (SELECT 1 FROM allowlist a WHERE a.provider=OLD.provider AND a.connection=OLD.connection AND a.scope=bridge_jobs.scope))
+        OR (OLD.scope='["group","*"]' AND scope LIKE '["group",%' AND NOT EXISTS (SELECT 1 FROM allowlist a WHERE a.provider=OLD.provider AND a.connection=OLD.connection AND a.scope=bridge_jobs.scope))
+      );
+   END;`,
 ];
 export const scope = (chat?: Chat) => (chat ? JSON.stringify([chat.kind, chat.id]) : "");
 export const HISTORY_LIMIT = 20;
@@ -173,9 +191,11 @@ export class Store {
       });
   }
   isAllowed(c: Connection, chat: Chat): boolean {
+    if (chat.id === "*") return false;
+    const wildcard = scope({ kind: chat.kind, id: "*" });
     return !!this.db
-      .query("SELECT 1 FROM allowlist WHERE provider=? AND connection=? AND scope=?")
-      .get(c.provider, c.connectionId, scope(chat));
+      .query("SELECT 1 FROM allowlist WHERE provider=? AND connection=? AND scope IN (?,?) LIMIT 1")
+      .get(c.provider, c.connectionId, scope(chat), wildcard);
   }
   listAllowed(c: Connection): Chat[] {
     return this.db
@@ -199,12 +219,15 @@ export class Store {
     );
   }
   allowed(m: InboundMessage) {
+    if (m.selfAuthored || m.chat.id === "*") return false;
+    const exact = scope(m.chat);
+    const wildcard = scope({ kind: m.chat.kind, id: "*" });
     const row = this.db
-      .query<{ everyMessage: number }, [string, string, string]>(
-        "SELECT everyMessage FROM allowlist WHERE provider=? AND connection=? AND scope=?",
+      .query<{ everyMessage: number }, [string, string, string, string, string]>(
+        "SELECT everyMessage FROM allowlist WHERE provider=? AND connection=? AND scope IN (?,?) ORDER BY (scope = ?) DESC LIMIT 1",
       )
-      .get(m.provider, m.connectionId, scope(m.chat));
-    if (!row || m.selfAuthored) return false;
+      .get(m.provider, m.connectionId, exact, wildcard, exact);
+    if (!row) return false;
     return m.chat.kind === "dm"
       ? m.chat.id === m.authorId
       : Boolean(row.everyMessage || m.mentioned || m.replyToBot);

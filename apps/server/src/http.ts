@@ -8,7 +8,7 @@ import {
 } from "@openbot-zalo/core";
 import { z } from "zod";
 import { connectionPattern, providers } from "./config";
-import { handleMcp } from "./mcp";
+import { handleAdminMcp, handleMcp } from "./mcp";
 import { chatSchema, type Registry } from "./registry";
 
 const headers = {
@@ -205,7 +205,12 @@ async function dispatch(reg: Registry, req: Request, url: URL, parts: string[]) 
     return await admin(reg, req, parts);
   }
   if (area === "mcp") {
-    if (parts.length !== 2 || !isProvider(p)) return empty(404);
+    if (parts.length !== 2) return empty(404);
+    if (p === "admin") {
+      authenticate(req, reg.config.apiKey);
+      return await handleAdminMcp(req, reg);
+    }
+    if (!isProvider(p)) return empty(404);
     authenticate(req, reg.config.mcpKeys[p]);
     return await handleMcp(req, p, reg);
   }

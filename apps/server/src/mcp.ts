@@ -15,6 +15,9 @@ import { isTrustedMediaUrl, noDiagnostics, ProviderError } from "@openbot-zalo/c
 import { z } from "zod";
 import { version } from "../../../package.json";
 
+import { connectionPattern, providers } from "./config";
+import type { Registry } from "./registry";
+
 export interface McpServices {
   diagnostics?: Diagnostics;
   connections(provider: Provider): string[];
@@ -233,7 +236,7 @@ function rpcError(status: number, message: string, headers: Record<string, strin
 class DiagnosticTransport extends WebStandardStreamableHTTPServerTransport {
   constructor(
     private readonly diagnostics: Diagnostics,
-    private readonly provider: Provider,
+    private readonly provider?: Provider,
   ) {
     super({ enableJsonResponse: true, maxRequestBodySize: 256 * 1024 });
   }
@@ -241,31 +244,30 @@ class DiagnosticTransport extends WebStandardStreamableHTTPServerTransport {
     const [message] = args;
     if ("error" in message)
       this.diagnostics.record("mcp.rpc", "rejected", {
-        provider: this.provider,
+        ...(this.provider && { provider: this.provider }),
         reason: "protocol",
       });
     else if ("result" in message && message.result.isError === true)
       this.diagnostics.record("mcp.rpc", "rejected", {
-        provider: this.provider,
+        ...(this.provider && { provider: this.provider }),
         reason: "tool-error",
       });
     return super.send(...args);
   }
 }
 
-/** The router must authenticate the caller and select provider from its matched URL before dispatch. */
-export async function handleMcp(
+async function serveMcp(
   req: Request,
-  provider: Provider,
-  services: McpServices,
+  server: McpServer,
+  diagnostics: Diagnostics,
+  provider?: Provider,
 ): Promise<Response> {
   // The integration is server-to-server. Do not accept browser-origin requests.
   if (req.headers.has("Origin")) return rpcError(403, "Browser origins not accepted.");
   if (req.method !== "POST")
     return rpcError(405, "Use POST for stateless MCP requests.", { Allow: "POST" });
-  const server = makeServer(provider, services);
   // No session ID generator or persistent notification stream; no state survives the response.
-  const transport = new DiagnosticTransport(services.diagnostics ?? noDiagnostics, provider);
+  const transport = new DiagnosticTransport(diagnostics, provider);
   try {
     await server.connect(transport);
     const res = await transport.handleRequest(req);
@@ -291,4 +293,148 @@ export async function handleMcp(
   } finally {
     await server.close();
   }
+}
+
+/** The router must authenticate the caller and select provider from its matched URL before dispatch. */
+export async function handleMcp(
+  req: Request,
+  provider: Provider,
+  services: McpServices,
+): Promise<Response> {
+  const server = makeServer(provider, services);
+  return serveMcp(req, server, services.diagnostics ?? noDiagnostics, provider);
+}
+
+const adminConn = z.strictObject({
+  provider: z.enum(providers),
+  connectionId: z.string().regex(connectionPattern),
+});
+const adminChat = z.strictObject({
+  kind: z.enum(["dm", "group"]),
+  id: id.describe("Chat ID, or '*' to allow all chats of this kind"),
+});
+
+function makeAdminServer(reg: Registry) {
+  const diagnostics = reg.diagnostics;
+  async function run(
+    event: DiagnosticEvent,
+    provider: Provider | undefined,
+    action: () => unknown,
+  ): Promise<CallToolResult> {
+    try {
+      const out = JSON.stringify(await action());
+      diagnostics.record(event, "ok", { ...(provider && { provider }) });
+      return { content: [{ type: "text", text: out }] };
+    } catch (error) {
+      if (error instanceof ToolFailure) {
+        diagnostics.record(event, "rejected", {
+          ...(provider && { provider }),
+          reason: error.reason,
+        });
+        return { isError: true, content: [{ type: "text", text: error.message }] };
+      }
+      diagnostics.record(event, "failed", { ...(provider && { provider }), error });
+      return {
+        isError: true,
+        content: [{ type: "text", text: "Admin operation failed. Check connection status." }],
+      };
+    }
+  }
+  const server = new McpServer({ name: "zalo-admin", version });
+  server.registerTool(
+    "admin_list_connections",
+    {
+      description:
+        "List all registered Zalo bridge connections with enabled state, runtime status, allowlist entries, and routes (never exposes credentials).",
+      inputSchema: z.strictObject({}),
+    },
+    () =>
+      run("mcp.admin_list_connections", undefined, () =>
+        reg.store.connections().map((c) => {
+          const rawState = reg.runtime(c)?.status().state;
+          const state = !rawState
+            ? c.enabled
+              ? "unavailable"
+              : "stopped"
+            : publicStates.has(rawState)
+              ? rawState
+              : "unknown";
+          return {
+            provider: c.provider,
+            connectionId: c.connectionId,
+            enabled: !!c.enabled,
+            state,
+            allowlist: reg.store.permissions(c),
+            routes: reg.store.routes(c),
+          };
+        }),
+      ),
+  );
+  server.registerTool(
+    "admin_allow_chat",
+    {
+      description:
+        "Approve a Zalo chat on a connection's allowlist. Pass chat.id='*' with kind='dm' to allow anyone to DM the agent, or a specific chat ID for strict allowlist mode.",
+      inputSchema: adminConn.extend({
+        chat: adminChat,
+        everyMessage: z
+          .boolean()
+          .optional()
+          .describe("Groups only: reply to every message even without @mention or reply"),
+      }),
+    },
+    ({ provider, connectionId, chat, everyMessage }) =>
+      run("mcp.admin_allow_chat", provider, () => {
+        const c: Connection = { provider, connectionId };
+        if (!reg.store.registered(c)) throw new ToolFailure("Connection not found.");
+        if ((provider === "zalo-oa" && chat.kind === "group") || (everyMessage && chat.kind !== "group"))
+          throw new ToolFailure("Invalid allowlist policy for this provider or chat kind.");
+        reg.store.allow(c, chat, everyMessage);
+        return { allowed: true, allowlist: reg.store.permissions(c) };
+      }),
+  );
+  server.registerTool(
+    "admin_revoke_chat",
+    {
+      description:
+        "Remove a Zalo chat (or '*' wildcard) from a connection's allowlist.",
+      inputSchema: adminConn.extend({ chat: adminChat }),
+    },
+    ({ provider, connectionId, chat }) =>
+      run("mcp.admin_revoke_chat", provider, () => {
+        const c: Connection = { provider, connectionId };
+        if (!reg.store.registered(c)) throw new ToolFailure("Connection not found.");
+        reg.store.revoke(c, chat);
+        return { revoked: true, allowlist: reg.store.permissions(c) };
+      }),
+  );
+  server.registerTool(
+    "admin_set_enabled",
+    {
+      description: "Enable or disable a registered Zalo bridge connection.",
+      inputSchema: adminConn.extend({ enabled: z.boolean() }),
+    },
+    ({ provider, connectionId, enabled }) =>
+      run("mcp.admin_set_enabled", provider, async () => {
+        const c: Connection = { provider, connectionId };
+        if (!reg.store.registered(c)) throw new ToolFailure("Connection not found.");
+        await reg.enable(c, enabled);
+        const rawState = reg.runtime(c)?.status().state;
+        const state = !rawState
+          ? enabled
+            ? "unavailable"
+            : "stopped"
+          : publicStates.has(rawState)
+            ? rawState
+            : "unknown";
+        return { enabled, state };
+      }),
+  );
+  return server;
+}
+
+/** Local operator-only MCP endpoint authenticated by API_KEY; never expose via public reverse proxy. */
+export async function handleAdminMcp(req: Request, reg: Registry): Promise<Response> {
+  const server = makeAdminServer(reg);
+  return serveMcp(req, server, reg.diagnostics);
 }
