@@ -479,9 +479,9 @@ test("/mcp/admin requires API_KEY and manages wildcard and per-chat allowlist", 
   expect(allowRes.status).toBe(200);
   const allowBody = await allowRes.json();
   expect(allowBody.result.isError).not.toBe(true);
-  expect(store.isAllowed({ provider: "zalo-bot", connectionId: "billing" }, { kind: "dm", id: "999" })).toBe(
-    true,
-  );
+  expect(
+    store.isAllowed({ provider: "zalo-bot", connectionId: "billing" }, { kind: "dm", id: "999" }),
+  ).toBe(true);
   const revokeRes = await call(
     "/mcp/admin",
     "POST",
@@ -497,7 +497,7 @@ test("/mcp/admin requires API_KEY and manages wildcard and per-chat allowlist", 
     accept,
   );
   expect(revokeRes.status).toBe(200);
-  expect(store.isAllowed({ provider: "zalo-bot", connectionId: "billing" }, { kind: "dm", id: "999" })).toBe(
-    false,
-  );
+  expect(
+    store.isAllowed({ provider: "zalo-bot", connectionId: "billing" }, { kind: "dm", id: "999" }),
+  ).toBe(false);
 });

@@ -387,7 +387,10 @@ function makeAdminServer(reg: Registry) {
       run("mcp.admin_allow_chat", provider, () => {
         const c: Connection = { provider, connectionId };
         if (!reg.store.registered(c)) throw new ToolFailure("Connection not found.");
-        if ((provider === "zalo-oa" && chat.kind === "group") || (everyMessage && chat.kind !== "group"))
+        if (
+          (provider === "zalo-oa" && chat.kind === "group") ||
+          (everyMessage && chat.kind !== "group")
+        )
           throw new ToolFailure("Invalid allowlist policy for this provider or chat kind.");
         reg.store.allow(c, chat, everyMessage);
         return { allowed: true, allowlist: reg.store.permissions(c) };
@@ -396,8 +399,7 @@ function makeAdminServer(reg: Registry) {
   server.registerTool(
     "admin_revoke_chat",
     {
-      description:
-        "Remove a Zalo chat (or '*' wildcard) from a connection's allowlist.",
+      description: "Remove a Zalo chat (or '*' wildcard) from a connection's allowlist.",
       inputSchema: adminConn.extend({ chat: adminChat }),
     },
     ({ provider, connectionId, chat }) =>

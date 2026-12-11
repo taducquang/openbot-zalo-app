@@ -245,12 +245,17 @@ test("wildcard DM allowlist permits real DMs while rejecting literal '*' as a se
   expect((await call(client, "send_text", { ...target, text: "hello" })).error).toBe(false);
   expect(sent).toEqual([{ c: bot, chat: dm, body: { text: "hello" } }]);
   expect(
-    (await call(client, "send_text", { connectionId: "shared", chat: { kind: "dm", id: "*" }, text: "x" }))
-      .error,
+    (
+      await call(client, "send_text", {
+        connectionId: "shared",
+        chat: { kind: "dm", id: "*" },
+        text: "x",
+      })
+    ).error,
   ).toBe(true);
-  expect((await call(client, "send_text", { connectionId: "shared", chat: group, text: "x" })).error).toBe(
-    true,
-  );
+  expect(
+    (await call(client, "send_text", { connectionId: "shared", chat: group, text: "x" })).error,
+  ).toBe(true);
   store.revoke(bot, { kind: "dm", id: "*" });
   expect((await call(client, "send_text", { ...target, text: "after revoke" })).error).toBe(true);
 });
